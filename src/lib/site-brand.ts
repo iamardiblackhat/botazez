@@ -18,6 +18,7 @@ export const brandMetadata: Metadata = {
   alternates: { canonical: SITE_URL },
   icons: {
     icon: [
+      { url: '/brand/botazez-icon-48.png', sizes: '48x48', type: 'image/png' },
       { url: '/brand/botazez-icon-192.png', sizes: '192x192', type: 'image/png' },
       { url: '/brand/botazez-icon-32.png', sizes: '32x32', type: 'image/png' },
       { url: '/brand/botazez-icon-16.png', sizes: '16x16', type: 'image/png' },
