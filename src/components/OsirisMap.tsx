@@ -1759,7 +1759,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         ],
         list: { heading: 'Headlines that mention it', items: headlines.map(h => ({ text: h.title || '', href: h.url, meta: [h.source, relativeTime(h.published)].filter(Boolean).join(' · ') })) },
         note: count > 0 ? 'Zone and severity are kept by hand; the headlines are live.' : 'Zone and severity are kept by hand.',
-        source: 'OSIRIS watch list',
+        source: 'Botazez watch list',
         coords,
         actions: [{ label: 'Live map', href: p.sourceUrl }],
       }));
@@ -1780,7 +1780,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         if (!e.features?.length) return;
         const p = e.features[0].properties as any;
         const coords = e.lngLat;
-        const srcUrl = p.url || SDK_SOURCE_URLS[p.source] || 'https://osirisai.live';
+        const srcUrl = p.url || SDK_SOURCE_URLS[p.source] || 'https://botazez.com';
         const domainLabel = p.domain === 'SEA' ? 'MARITIME LINK' : p.domain === 'AIR' ? 'AIR CORRIDOR' : 'NAVAL INTEL';
         const domainColor = p.domain === 'SEA' ? '#4FC3F7' : p.domain === 'AIR' ? '#B3E5FC' : '#81D4FA';
         popup([coords.lng, coords.lat], popupCard({
@@ -1792,9 +1792,9 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
             { label: 'From', value: p.fromName || 'Origin' },
             { label: 'To', value: p.toName || 'Destination' },
             { label: 'Domain', value: p.domain === 'SEA' ? 'Sea' : p.domain === 'AIR' ? 'Air' : 'Intelligence' },
-            { label: 'Source', value: p.source || 'OSIRIS' },
+            { label: 'Source', value: p.source || 'Botazez' },
           ],
-          source: 'OSIRIS SDK',
+          source: 'Botazez SDK',
           coords: [coords.lng, coords.lat],
           actions: [{ label: 'Open source', href: srcUrl }],
         }));
@@ -1864,7 +1864,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
           { label: 'Network', value: known(p.as), wide: true },
           { label: 'Type', value: self || ble ? '' : titleCase(String(p.type || '').replace(/_/g, ' ')) },
         ],
-        source: ble ? 'Bluetooth scan' : 'OSIRIS Recon',
+        source: ble ? 'Bluetooth scan' : 'Botazez Recon',
         coords,
         actions: isIp ? [{ label: 'Shodan host', href: `https://www.shodan.io/host/${encodeURIComponent(p.id)}` }] : [],
       }));
@@ -1888,7 +1888,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
           { label: 'Active threats', value: String(activeThreats.length), tone: activeThreats.length ? riskTone : undefined },
         ],
         list: { heading: 'Active threats', items: activeThreats.map(t => ({ text: String(t) })) },
-        source: 'OSIRIS supply chain',
+        source: 'Botazez supply chain',
         coords,
         actions: [satelliteView(coords[0], coords[1])],
       }));
@@ -2132,7 +2132,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
         facts: [
           { label: 'Owner / operator', value: p.owner ? String(p.owner) : '', wide: true },
         ],
-        source: 'OSIRIS nuclear register',
+        source: 'Botazez nuclear register',
         coords,
         actions: [{ label: 'Reference', href: p.sourceUrl }, satelliteView(coords[0], coords[1], 14)],
       }));
@@ -2198,7 +2198,7 @@ function OsirisMap({ data, activeLayers, onEntityClick, onMouseCoords, onRightCl
           { label: 'Risk', value: titleCase(p.risk || 'unknown'), tone: riskTone },
         ],
         facts: [{ label: 'Role', value: share ? '' : shareText, wide: true }],
-        source: ais ? 'OSIRIS · live AIS' : 'OSIRIS',
+        source: ais ? 'Botazez · live AIS' : 'Botazez',
         coords,
         actions: [satelliteView(coords[0], coords[1], 9)],
       }));
