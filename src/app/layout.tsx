@@ -3,7 +3,6 @@ import { Analytics } from '@vercel/analytics/next';
 import ErrorBoundary from '@/components/ErrorBoundary';
 import { brandMetadata, brandStructuredData } from '@/lib/site-brand';
 import './globals.css';
-import './omnelia-glass.css';
 
 export const metadata = brandMetadata;
 export const viewport: Viewport = { themeColor: '#D4AF37', width: 'device-width', initialScale: 1, maximumScale: 5, colorScheme: 'dark' };

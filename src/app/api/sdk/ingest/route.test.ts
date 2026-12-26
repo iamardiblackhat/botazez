@@ -1,14 +1,14 @@
 import { describe, it, expect, vi, beforeAll, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
 
-type Route = typeof import('./handler');
+type Route = typeof import('./route');
 let route: Route;
 const store = () => (globalThis as unknown as { sdkEntityStore: Map<string, unknown> }).sdkEntityStore;
 
 beforeAll(async () => {
   // The key is read when the module loads.
   vi.stubEnv('SDK_INGEST_KEY', 'test-key');
-  route = await import('./handler');
+  route = await import('./route');
 });
 
 beforeEach(() => store().clear());

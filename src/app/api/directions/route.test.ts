@@ -9,7 +9,7 @@ import {
   normalizeOsrm,
   type ValhallaResponse,
   type OsrmResponse,
-} from './handler';
+} from './route';
 
 describe('decodePolyline', () => {
   it('round-trips a known precision-6 shape to real coordinates', () => {

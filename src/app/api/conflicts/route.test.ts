@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { GET, matchZone } from './handler';
+import { GET, matchZone } from './route';
 
 describe('matchZone', () => {
   it('files a headline under the zone whose query it contains, word for word', () => {

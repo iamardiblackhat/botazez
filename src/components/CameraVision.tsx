@@ -1,18 +1,21 @@
 'use client';
 
 import { useEffect, useId, useRef, useState, type CSSProperties } from 'react';
-import { CarFront, Eye, Loader2, ScanSearch, Timer, X } from 'lucide-react';
+import { CarFront, Eye, Loader2, ScanSearch, Sigma, Timer, X } from 'lucide-react';
+import { wallTotals } from '@/lib/camera-wall';
 import { VEHICLES, type Detection, type Label } from '@/lib/vision/detect';
 import { countWords, describeWatch, labelWord, type FrameAnalysis } from '@/lib/vision/analysis';
 import type { Colour } from '@/lib/vision/colour';
 import { identityWords, pickVehicles, type Identity } from '@/lib/vision/identify';
-import { clearLook, identifyVehicles, look, prime, sourceOf, useLook, type Look, type VisionCamera } from '@/lib/vision/store';
+import { clearLook, identifyVehicles, look, prime, sourceOf, useLook, type Look, type VisionCamera, type WatchCount } from '@/lib/vision/store';
 
 /**
  * OSIRIS — AI Analyze on a camera.
  *
  * AI Analyze counts what is in the current frame and reads each vehicle's
- * colour; Watch follows the feed for half a minute and reports how it changed.
+ * colour; Watch follows the feed for half a minute and reports how it changed,
+ * and on a live stream counts every vehicle that passes, each once, as it
+ * goes: a box locks on and takes its number as it is counted.
  * Both run on the reader's own device, free, with the detector in a worker.
  * Identify asks the reader's own AI model to name the largest vehicles' makes
  * and models. OI Assist looks through the same overlay, so whatever it is
@@ -144,9 +147,11 @@ function chipText(d: Detection, id?: Identity): string {
   return `${d.colour ? `${d.colour} ` : ''}${labelWord(d.label, 1)}`.toUpperCase();
 }
 
-function Targets({ a, reveal, px, byIndex }: { a: FrameAnalysis; reveal: boolean; px: number | null; byIndex?: Record<number, Identity> }) {
+function Targets({ a, reveal, px, byIndex, count }: { a: FrameAnalysis; reveal: boolean; px: number | null; byIndex?: Record<number, Identity>; count?: WatchCount }) {
   const [focus, setFocus] = useState<number | null>(null);
   const { width: W, height: H, detections } = a;
+  // A box's number: the make and model's once named, else its place in a live watch's count.
+  const tagOf = (i: number) => (byIndex ? byIndex[i]?.n : count?.numbers[i] ?? undefined);
   // The largest boxes are drawn first, so a small one inside a large one can still be pointed at.
   const order = detections.map((_, i) => i).sort((x, y) => detections[y].box[2] * detections[y].box[3] - detections[x].box[2] * detections[x].box[3]);
   const dot = px ? 7 * px : W / 70;
@@ -158,11 +163,13 @@ function Targets({ a, reveal, px, byIndex }: { a: FrameAnalysis; reveal: boolean
         const colour = tone(d.label);
         const at = reveal ? reachedAt(d.box, H) : 0;
         const arm = Math.max(Math.min(w, h) * 0.28, Math.min(w, h, (px ?? 1) * 5));
+        // Revealed with the frame, or counted on this frame of a watch: it locks on.
+        const lock = reveal || !!count?.fresh.includes(i);
         return (
           <g key={i} style={{ opacity: focus !== null && focus !== i ? 0.22 : 1, transition: 'opacity 0.2s' }}
             onPointerEnter={() => setFocus(i)} onClick={e => { e.stopPropagation(); setFocus(focus === i ? null : i); }}>
-            <g className={reveal ? 'vision-lock' : undefined} style={{ '--at': `${at}ms` } as CSSProperties}>
-              <rect x={x} y={y} width={w} height={h} opacity={0} className={reveal ? 'vision-flash' : undefined} style={{ fill: colour, '--at': `${at}ms` } as CSSProperties} pointerEvents="all" />
+            <g className={lock ? 'vision-lock' : undefined} style={{ '--at': `${at}ms` } as CSSProperties}>
+              <rect x={x} y={y} width={w} height={h} opacity={0} className={lock ? 'vision-flash' : undefined} style={{ fill: colour, '--at': `${at}ms` } as CSSProperties} pointerEvents="all" />
               <rect x={x} y={y} width={w} height={h} fill="none" style={{ stroke: colour }} strokeOpacity={0.3} strokeWidth={1} vectorEffect="non-scaling-stroke" />
               <path d={corners(x, y, w, h, arm)} fill="none" style={{ stroke: colour }} strokeWidth={focus === i ? 2.5 : 2} vectorEffect="non-scaling-stroke" />
               {d.colour && w > dot * 2.6 && h > dot * 2 && (
@@ -177,17 +184,19 @@ function Targets({ a, reveal, px, byIndex }: { a: FrameAnalysis; reveal: boolean
         if (focus !== null && detections[focus]) {
           const d = detections[focus];
           const id = byIndex?.[focus];
+          const n = tagOf(focus);
           const text = [chipText(d, id), id?.make ? id.confidence.toUpperCase() : `${Math.round(d.score * 100)}%`, clock(a.at)].join(' · ');
-          const at = placeChip(d.box, text, id !== undefined, px, W, null);
-          return at && <Chip at={at} text={text} n={id?.n} colour={tone(d.label)} px={px} />;
+          const at = placeChip(d.box, text, n !== undefined, px, W, null);
+          return at && <Chip at={at} text={text} n={n} colour={tone(d.label)} px={px} />;
         }
         const placed: Place[] = [];
         return pickVehicles(detections).map(i => {
           const d = detections[i];
           const id = byIndex?.[i];
+          const n = tagOf(i);
           const text = chipText(d, id);
-          const at = placeChip(d.box, text, id !== undefined, px, W, placed);
-          return at && <Chip key={i} at={at} text={text} n={id?.n} colour={tone(d.label)} px={px} delay={reveal ? reachedAt(d.box, H) : undefined} />;
+          const at = placeChip(d.box, text, n !== undefined, px, W, placed);
+          return at && <Chip key={i} at={at} text={text} n={n} colour={tone(d.label)} px={px} delay={reveal ? reachedAt(d.box, H) : undefined} />;
         });
       })()}
     </g>
@@ -249,14 +258,17 @@ function Frame({ state, fit }: { state: Look; fit: 'cover' | 'contain' }) {
         {/* The veil slides off behind the sweep line: above it the frame is clear, below it still being read. */}
         {a && state.reveal && <g key={a.at} className="vision-sweep" style={{ '--sweep': `${REVEAL_MS}ms` } as CSSProperties}>{sweep}{veil}</g>}
       </g>
-      {a && <Targets key={a.at} a={a} reveal={!!state.reveal} px={px} byIndex={state.identify?.byIndex} />}
+      {a && <Targets key={a.at} a={a} reveal={!!state.reveal} px={px} byIndex={state.identify?.byIndex} count={state.watch?.count} />}
     </svg>
   );
 }
 
 /** What the look is doing, in a few words. */
 function doing(state: Look): string {
-  if (state.mode === 'watch' && state.watch && state.analysis) return `WATCHING ${Math.round(state.watch.elapsed)} / ${state.watch.seconds}S`;
+  if (state.mode === 'watch' && state.watch && state.analysis) {
+    const counted = state.watch.count ? ` · ${state.watch.count.tally.vehicles} COUNTED` : '';
+    return `WATCHING ${Math.round(state.watch.elapsed)} / ${state.watch.seconds}S${counted}`;
+  }
   if (!state.frame) return 'ACQUIRING FRAME';
   if (state.scan) {
     if (!state.scan.pass) return 'LOADING DETECTOR';
@@ -266,7 +278,7 @@ function doing(state: Look): string {
   return 'ANALYSING';
 }
 
-export default function CameraVision({ camera, fit, ready }: { camera: VisionCamera; fit: 'cover' | 'contain'; ready: boolean }) {
+export default function CameraVision({ camera, fit, ready, mini = false }: { camera: VisionCamera; fit: 'cover' | 'contain'; ready: boolean; mini?: boolean }) {
   const state = useLook(camera.id);
   const source = sourceOf(camera);
   if (!source) return null;
@@ -277,6 +289,19 @@ export default function CameraVision({ camera, fit, ready }: { camera: VisionCam
   const start = (watch: number) => { look(camera, { watch, by: 'you' }).catch(() => {}); };
   const warm = () => prime(camera);
   const accent = oi ? 'var(--cyan-primary)' : 'var(--gold-primary)';
+
+  /* A thumbnail on the minimized wall keeps the live picture clear: a look in
+     progress carries on, shown by a dot and, for a watch, how far along it is. */
+  if (mini) return busy ? (
+    <>
+      <span className="absolute top-1 right-1 z-30 w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: accent, boxShadow: `0 0 8px ${accent}` }} />
+      {state.mode === 'watch' && state.watch && (
+        <div className="absolute bottom-0 left-0 right-0 h-[2px] z-30 bg-white/10">
+          <div className="h-full transition-[width] duration-700" style={{ width: `${(state.watch.elapsed / state.watch.seconds) * 100}%`, background: accent }} />
+        </div>
+      )}
+    </>
+  ) : null;
 
   return (
     <>
@@ -291,26 +316,29 @@ export default function CameraVision({ camera, fit, ready }: { camera: VisionCam
 
       {/* The controls, until there is something to show. */}
       {ready && !a && !busy && state?.status !== 'error' && (
-        <div className="absolute bottom-3 left-3 z-30 flex items-center gap-1">
+        /* A narrow picture (a phone's wall) has room for the icons, not the words. */
+        <div className="absolute bottom-1.5 left-1.5 @[300px]:bottom-3 @[300px]:left-3 z-30 flex items-center gap-1">
           <button onClick={() => start(0)} onPointerEnter={warm} onFocus={warm} onTouchStart={warm} aria-label="AI analyze this frame"
-            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-black/80 border text-[9px] font-mono font-bold tracking-[0.2em] transition-all hover:bg-[var(--gold-primary)] hover:text-black hover:shadow-[0_0_18px_var(--gold-primary)]"
+            className="flex items-center gap-1.5 p-1.5 @[300px]:px-2.5 bg-black/80 border text-[9px] font-mono font-bold tracking-[0.2em] transition-all hover:bg-[var(--gold-primary)] hover:text-black hover:shadow-[0_0_18px_var(--gold-primary)]"
             style={{ borderColor: 'var(--gold-primary)', color: 'var(--gold-primary)' }} title="Count what is in view and read the vehicles' colours: free, on this device">
-            <ScanSearch className="w-3 h-3" /> AI ANALYZE
+            <ScanSearch className="w-3 h-3" /><span className="hidden @[300px]:inline">AI ANALYZE</span>
           </button>
           <button onClick={() => start(WATCH_SECONDS)} onPointerEnter={warm} onFocus={warm} onTouchStart={warm} aria-label={`Watch for ${WATCH_SECONDS} seconds`}
-            className="flex items-center gap-1.5 px-2.5 py-1.5 bg-black/75 border border-white/15 text-[9px] font-mono tracking-[0.2em] text-[var(--text-secondary)] transition-colors hover:text-white hover:border-white/40"
-            title={`Follow the feed for ${WATCH_SECONDS} seconds and see how it changes`}>
-            <Timer className="w-3 h-3" /> WATCH {WATCH_SECONDS}S
+            className="flex items-center gap-1.5 p-1.5 @[300px]:px-2.5 bg-black/75 border border-white/15 text-[9px] font-mono tracking-[0.2em] text-[var(--text-secondary)] transition-colors hover:text-white hover:border-white/40"
+            title={source === 'video'
+              ? `Follow the stream for ${WATCH_SECONDS} seconds and count every vehicle that passes`
+              : `Follow the feed for ${WATCH_SECONDS} seconds and see how it changes`}>
+            <Timer className="w-3 h-3" /><span className="hidden @[300px]:inline">WATCH {WATCH_SECONDS}S</span>
           </button>
         </div>
       )}
 
       {/* Working: who is looking, and how far along. */}
       {busy && (
-        <div className="absolute bottom-3 left-3 z-30 flex items-center gap-2 px-2.5 py-1.5 bg-black/85 border text-[9px] font-mono tracking-[0.2em] text-white"
+        <div className="absolute bottom-3 left-3 z-30 max-w-[calc(100%-1.5rem)] flex items-center gap-2 px-2.5 py-1.5 bg-black/85 border text-[9px] font-mono tracking-[0.2em] text-white"
           style={{ borderColor: `color-mix(in srgb, ${accent} 60%, transparent)` }}>
-          <span className="w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: accent, boxShadow: `0 0 8px ${accent}` }} />
-          <span>{oi && <span style={{ color: accent }}>OI IS LOOKING · </span>}{doing(state)}</span>
+          <span className="flex-shrink-0 w-1.5 h-1.5 rounded-full animate-pulse" style={{ background: accent, boxShadow: `0 0 8px ${accent}` }} />
+          <span className="truncate">{oi && <span style={{ color: accent }}>OI IS LOOKING · </span>}{doing(state)}</span>
           <button onClick={() => clearLook(camera.id)} aria-label="Stop" className="ml-1 text-[var(--text-muted)] hover:text-white"><X className="w-3 h-3" /></button>
         </div>
       )}
@@ -332,12 +360,12 @@ export default function CameraVision({ camera, fit, ready }: { camera: VisionCam
 
 /* ───────────── What it found, below the picture ───────────── */
 
-function Big({ n, word, colour, ms }: { n: number; word: string; colour: string; ms: number }) {
+function Big({ n, word, colour, ms, small = false }: { n: number; word: string; colour: string; ms: number; small?: boolean }) {
   const shown = useCountUp(n, ms);
   return (
     <div className="flex flex-col">
-      <span className="text-[28px] leading-none font-mono font-bold tabular-nums" style={{ color: colour, textShadow: `0 0 18px color-mix(in srgb, ${colour} 55%, transparent)` }}>{shown}</span>
-      <span className="mt-1 text-[8px] font-mono tracking-[0.3em] text-white/55">{word}</span>
+      <span className={`${small ? 'text-[18px]' : 'text-[28px]'} leading-none font-mono font-bold tabular-nums`} style={{ color: colour, textShadow: `0 0 18px color-mix(in srgb, ${colour} 55%, transparent)` }}>{shown}</span>
+      <span className={`${small ? 'mt-0.5 tracking-[0.2em]' : 'mt-1 tracking-[0.3em]'} text-[8px] font-mono text-white/55`}>{word}</span>
     </div>
   );
 }
@@ -347,12 +375,15 @@ const Tag = ({ n }: { n: number }) => (
   <span className="px-1 text-[8px] leading-tight font-bold text-black" style={{ background: 'var(--cyan-primary)' }}>{n}</span>
 );
 
-function Report({ camera, state, a }: { camera: VisionCamera; state: Look; a: FrameAnalysis }) {
+function Report({ camera, state, a, compact }: { camera: VisionCamera; state: Look; a: FrameAnalysis; compact: boolean }) {
   const busy = state.status === 'working';
   const ms = state.reveal ? REVEAL_MS : 400;
   const vehicles = a.detections.filter(d => isVehicle(d.label)).length;
   const people = a.counts.person ?? 0;
-  const kinds = (Object.entries(a.counts) as [Label, number][]).filter(([l]) => l !== 'person').sort((x, y) => y[1] - x[1]);
+  // A live watch tells everything it has counted so far; anything else, what is in this frame.
+  const count = state.watch?.count?.tally;
+  const over = busy ? 'COUNTED' : `IN ${state.watch?.seconds}S`;
+  const kinds = (Object.entries(count?.counts ?? a.counts) as [Label, number][]).filter(([l]) => l !== 'person').sort((x, y) => y[1] - x[1]);
   const colours = a.colours ? (Object.entries(a.colours) as [Colour, number][]).sort((x, y) => y[1] - x[1]) : [];
   const identifiable = pickVehicles(a.detections).length;
   const ids = state.identify;
@@ -360,7 +391,7 @@ function Report({ camera, state, a }: { camera: VisionCamera; state: Look; a: Fr
   const canIdentify = identifiable > 0 && !busy && ids?.status !== 'done';
   const accent = state.by === 'oi' ? 'var(--cyan-primary)' : 'var(--gold-primary)';
   return (
-    <div className="vision-rise relative bg-black px-3 pt-2 pb-2.5 border-t" style={{ borderColor: `color-mix(in srgb, ${accent} 35%, transparent)` }} aria-live="polite">
+    <div className={`vision-rise relative bg-black border-t ${compact ? 'px-2 pt-1.5 pb-2' : 'px-3 pt-2 pb-2.5'}`} style={{ borderColor: `color-mix(in srgb, ${accent} 35%, transparent)` }} aria-live="polite">
       <div className="flex items-center gap-2 text-[9px] font-mono tracking-[0.18em] text-white/60">
         <Eye className="w-3 h-3 flex-shrink-0" style={{ color: accent }} />
         <span className="truncate">{state.by === 'oi' ? 'OI LOOKED' : 'ANALYSED'} {clock(a.at)} · {a.light.toUpperCase()}</span>
@@ -381,33 +412,52 @@ function Report({ camera, state, a }: { camera: VisionCamera; state: Look; a: Fr
         )}
       </div>
 
-      <div className="mt-2 flex items-end gap-5">
-        <Big n={vehicles} word={vehicles === 1 ? 'VEHICLE' : 'VEHICLES'} colour="var(--cyan-primary)" ms={ms} />
-        <Big n={people} word={people === 1 ? 'PERSON' : 'PEOPLE'} colour="var(--gold-primary)" ms={ms} />
-        <div className="ml-auto pb-0.5 text-right text-[9px] font-mono tracking-wide text-[var(--text-secondary)] leading-relaxed">
-          <div>{kinds.length ? kinds.map(([l, n]) => `${n} ${labelWord(l, n)}`).join(' · ').toUpperCase() : vehicles + people ? '' : 'NOTHING IN VIEW IT CAN COUNT'}</div>
-          <div className="text-white/45" title="Read by a detector running in this browser: nothing is sent anywhere">
-            {a.passes > 1 ? `${a.passes} PASSES · ` : ''}<span style={{ color: accent }}>{a.ms < 1000 ? `${a.ms} MS` : `${(a.ms / 1000).toFixed(1)} S`}</span> · ON THIS DEVICE
-          </div>
+      <div className={`${compact ? 'mt-1.5 gap-3' : 'mt-2 gap-5'} flex items-end`}>
+        {count ? (
+          <>
+            <Big n={count.vehicles} word={`${count.vehicles === 1 ? 'VEHICLE' : 'VEHICLES'} ${over}`} colour="var(--cyan-primary)" ms={ms} small={compact} />
+            <Big n={count.people} word={`${count.people === 1 ? 'PERSON' : 'PEOPLE'} ${over}`} colour="var(--gold-primary)" ms={ms} small={compact} />
+          </>
+        ) : (
+          <>
+            <Big n={vehicles} word={vehicles === 1 ? 'VEHICLE' : 'VEHICLES'} colour="var(--cyan-primary)" ms={ms} small={compact} />
+            <Big n={people} word={people === 1 ? 'PERSON' : 'PEOPLE'} colour="var(--gold-primary)" ms={ms} small={compact} />
+          </>
+        )}
+        <div className={`ml-auto min-w-0 pb-0.5 text-right font-mono tracking-wide text-[var(--text-secondary)] leading-relaxed ${compact ? 'text-[8px]' : 'text-[9px]'}`}>
+          <div className={compact ? 'truncate' : undefined}>{kinds.length ? kinds.map(([l, n]) => `${n} ${labelWord(l, n)}`).join(' · ').toUpperCase() : vehicles + people ? '' : 'NOTHING IN VIEW IT CAN COUNT'}</div>
+          {count && (
+            <div className={compact ? 'truncate' : undefined} title="Moving: it crossed the picture while watched. Standing: parked, queued or waiting the whole time it was seen.">
+              {vehicles} IN VIEW · {count.moving} MOVING · {count.standing} STANDING
+            </div>
+          )}
+          {!compact && (
+            <div className="text-white/45" title="Read by a detector running in this browser: nothing is sent anywhere">
+              {a.passes > 1 ? `${a.passes} PASSES · ` : ''}<span style={{ color: accent }}>{a.ms < 1000 ? `${a.ms} MS` : `${(a.ms / 1000).toFixed(1)} S`}</span> · ON THIS DEVICE
+            </div>
+          )}
         </div>
       </div>
 
       {vehicles > 0 && (a.colours ? (
-        <div className="mt-2">
-          <div className="vision-grow flex h-1.5 gap-px" style={{ '--sweep': `${ms}ms` } as CSSProperties}>
+        <div className={compact ? 'mt-1.5' : 'mt-2'}>
+          <div className={`vision-grow flex gap-px ${compact ? 'h-1' : 'h-1.5'}`} style={{ '--sweep': `${ms}ms` } as CSSProperties}>
             {colours.map(([c, n]) => (
               <span key={c} title={`${n} ${c}`} className="h-full transition-[flex-grow] duration-500" style={{ flexGrow: n, background: SWATCH[c], boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.4)' }} />
             ))}
           </div>
-          <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[9px] font-mono tracking-wide text-[var(--text-secondary)]">
-            {colours.map(([c, n]) => (
-              <span key={c} className="flex items-center gap-1">
-                <span className="w-1.5 h-1.5" style={{ background: SWATCH[c], boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.45)' }} />{n} {c.toUpperCase()}
-              </span>
-            ))}
-          </div>
+          {/* A tile keeps the bar; its swatches say each colour on hover. */}
+          {!compact && (
+            <div className="mt-1 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[9px] font-mono tracking-wide text-[var(--text-secondary)]">
+              {colours.map(([c, n]) => (
+                <span key={c} className="flex items-center gap-1">
+                  <span className="w-1.5 h-1.5" style={{ background: SWATCH[c], boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.45)' }} />{n} {c.toUpperCase()}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
-      ) : (
+      ) : !compact && (
         <div className="mt-2 text-[9px] font-mono tracking-wide text-[var(--text-secondary)]">COLOURS UNREADABLE: THIS PICTURE HAS NO COLOUR (INFRARED OR NIGHT)</div>
       ))}
 
@@ -430,15 +480,69 @@ function Report({ camera, state, a }: { camera: VisionCamera; state: Look; a: Fr
       )}
       {ids?.status === 'error' && <div className="mt-1 text-[9px] font-mono tracking-wide text-red-300">{ids.error}</div>}
       {state.watch?.summary && (
-        <div className="mt-1 text-[9px] font-mono tracking-wide text-[var(--text-secondary)]">{describeWatch(state.watch.summary)}</div>
+        <div className={`mt-1 font-mono tracking-wide text-[var(--text-secondary)] ${compact ? 'text-[8px] truncate' : 'text-[9px]'}`} title={compact ? describeWatch(state.watch.summary) : undefined}>{describeWatch(state.watch.summary)}</div>
       )}
     </div>
   );
 }
 
-/** What the analysis found, told beneath the picture so that nothing covers it. */
-export function VisionReport({ camera }: { camera: VisionCamera }) {
+/** What the analysis found, told beneath the picture so that nothing covers it; `compact` for a tile on the camera wall. */
+export function VisionReport({ camera, compact = false }: { camera: VisionCamera; compact?: boolean }) {
   const state = useLook(camera.id);
   if (!state?.analysis) return null;
-  return <Report camera={camera} state={state} a={state.analysis} />;
+  return <Report camera={camera} state={state} a={state.analysis} compact={compact} />;
+}
+
+/* ───────────── Every camera on the wall, together ───────────── */
+
+/**
+ * The camera wall's cameras added up: what is in view across all of them, what
+ * the live watches have counted passing between them, the busiest, and the
+ * colours of every vehicle seen. Shown under the tiles once any is analysed.
+ */
+export function WallReport({ cameras, looks }: { cameras: { id: string; name?: string }[]; looks: (Look | null)[] }) {
+  const t = wallTotals(looks);
+  if (!t.analysed) return null;
+  const ms = 600;
+  const kinds = (Object.entries(t.kinds) as [Label, number][]).filter(([l]) => l !== 'person').sort((x, y) => y[1] - x[1]);
+  const colours = (Object.entries(t.colours) as [Colour, number][]).sort((x, y) => y[1] - x[1]);
+  const busiest = t.busiest && t.analysed > 1 ? cameras[t.busiest.index] : null;
+  const oi = looks.some(l => l?.by === 'oi');
+  const accent = oi ? 'var(--cyan-primary)' : 'var(--gold-primary)';
+  return (
+    <div className="vision-rise relative px-3 pt-2 pb-2.5 border-t bg-black" style={{ borderColor: `color-mix(in srgb, ${accent} 35%, transparent)` }} aria-live="polite">
+      <div className="flex items-center gap-2 text-[9px] font-mono tracking-[0.18em] text-white/60">
+        <Sigma className="w-3 h-3 flex-shrink-0" style={{ color: accent }} />
+        <span className="truncate">
+          {oi ? 'OI LOOKED · ' : ''}ALL CAMERAS · {t.analysed} OF {t.cameras} ANALYSED{t.working ? ` · ${t.working} READING` : ''}
+        </span>
+        {busiest && t.busiest && (
+          <span className="ml-auto truncate text-right text-[var(--text-secondary)]" title={busiest.name}>
+            BUSIEST <span className="px-1 font-bold text-black" style={{ background: 'var(--gold-primary)' }}>{t.busiest.index + 1}</span> {busiest.name?.toUpperCase()} · {t.busiest.vehicles}
+          </span>
+        )}
+      </div>
+      <div className="mt-2 flex items-end gap-5">
+        <Big n={t.vehicles} word={t.vehicles === 1 ? 'VEHICLE IN VIEW' : 'VEHICLES IN VIEW'} colour="var(--cyan-primary)" ms={ms} />
+        <Big n={t.people} word={t.people === 1 ? 'PERSON IN VIEW' : 'PEOPLE IN VIEW'} colour="var(--gold-primary)" ms={ms} />
+        {t.counted && (
+          <div className="pl-5 border-l border-white/10">
+            <Big n={t.counted.vehicles} word={`COUNTED PASSING · ${t.counted.streams} ${t.counted.streams === 1 ? 'STREAM' : 'STREAMS'}`} colour="var(--cyan-primary)" ms={ms} />
+          </div>
+        )}
+        <div className="ml-auto min-w-0 pb-0.5 text-right text-[9px] font-mono tracking-wide text-[var(--text-secondary)] leading-relaxed">
+          <div className="truncate">{kinds.length ? kinds.map(([l, n]) => `${n} ${labelWord(l, n)}`).join(' · ').toUpperCase() : t.people ? '' : 'NOTHING IN VIEW IT CAN COUNT'}</div>
+          {t.counted && <div className="truncate">{t.counted.moving} MOVING · {t.counted.standing} STANDING · {t.counted.people} {t.counted.people === 1 ? 'PERSON' : 'PEOPLE'} COUNTED</div>}
+          <div className="text-white/45" title="Read by a detector running in this browser: nothing is sent anywhere">ON THIS DEVICE</div>
+        </div>
+      </div>
+      {colours.length > 0 && (
+        <div className="mt-2 vision-grow flex h-1.5 gap-px" style={{ '--sweep': `${ms}ms` } as CSSProperties}>
+          {colours.map(([c, n]) => (
+            <span key={c} title={`${n} ${c}`} className="h-full transition-[flex-grow] duration-500" style={{ flexGrow: n, background: SWATCH[c], boxShadow: 'inset 0 0 0 1px rgba(255,255,255,0.4)' }} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }

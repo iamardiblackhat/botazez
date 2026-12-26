@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { GET, onTorExitList } from './handler';
+import { GET, onTorExitList } from './route';
 
 describe('onTorExitList', () => {
   const list = '11.1.1.10\n8.8.8.8\n185.220.101.1\n';

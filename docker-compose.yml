@@ -1,10 +1,9 @@
 name: osiris
 services:
   osiris:
-    # Pulls the prebuilt image from GitHub Container Registry. The `build:`
-    # block is kept as a fallback: `docker compose up -d` uses the registry
-    # image if present/pullable, otherwise builds locally from the Dockerfile.
-    # Run `docker compose pull` to fetch the latest published image.
+    # Builds locally from the Dockerfile so you always run the cloned code.
+    # To use the prebuilt image instead, replace the `build:` block below with
+    # `image: ghcr.io/simplifaisoul/osiris:latest`.
     build:
       context: .
       dockerfile: Dockerfile
@@ -12,7 +11,7 @@ services:
     # Host port is configurable via OSIRIS_PORT in .env (defaults to 3000).
     ports:
       - "${OSIRIS_PORT:-3000}:3000"
-    # Optional API keys / scanner backend — copy .env.template to .env and
+    # Optional API keys / scanner backend — copy .env.example to .env and
     # fill in what you need. Missing file is ignored (keyless feeds still work).
     env_file:
       - path: .env
@@ -48,8 +47,12 @@ services:
       context: ./intel
       dockerfile: Dockerfile
     container_name: osiris-intel
+    # The app reaches this over the compose network (osiris-intel:4000); the
+    # host port is for local debugging only, so it is not published beyond
+    # this machine. Its rate limiter trusts X-Forwarded-For, which only the
+    # app's proxy route sets.
     ports:
-      - "4000:4000"
+      - "127.0.0.1:4000:4000"
     restart: unless-stopped
     networks:
       - default
@@ -81,11 +84,11 @@ x-casaos:
   tagline:
     en_us: Real-time global OSINT intelligence dashboard
   title:
-    en_us: Botazez by Omnelia SI
-  icon: https://botazez.com/brand/botazez-icon-512.png
-  thumbnail: https://botazez.com/brand/botazez-social-v3.png
+    en_us: OSIRIS
+  icon: https://raw.githubusercontent.com/simplifaisoul/osiris/master/public/casaos-icon.png
+  thumbnail: https://raw.githubusercontent.com/simplifaisoul/osiris/master/public/og-image.png
   screenshot_link:
-    - https://botazez.com/brand/botazez-social-v3.png
+    - https://raw.githubusercontent.com/simplifaisoul/osiris/master/public/og-image.png
   scheme: http
   hostname: ""
   port_map: "3000"

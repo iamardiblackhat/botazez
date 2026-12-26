@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { mapRecord, streamKind, sample, type OpenCctvRecord } from './opencctv';
+import { mapRecord, streamKind, sample, idsInBox, TURKEY_BOX, type OpenCctvRecord } from './opencctv';
 
 /** A representative row from /api/cameras/batch. */
 const sampleRow: OpenCctvRecord = {
@@ -92,6 +92,12 @@ describe('mapRecord', () => {
     })).toBeNull();
   });
 
+  it('drops a camera whose feed is one of OpenCCTV’s own link schemes', () => {
+    expect(mapRecord({ ...sampleRow, id: 'singapore-4712', feed_type: 'image', feed_url: 'singapore://4712' })).toBeNull();
+    expect(mapRecord({ ...sampleRow, id: 'jma-volcam-20301', feed_type: 'image', feed_url: 'jma-volcam://20301' })).toBeNull();
+    expect(mapRecord({ ...sampleRow, feed_type: 'iframe', feed_url: 'ipcamlive://mypefkosmainbeach' })).toBeNull();
+  });
+
   it('leaves Via Lietuva cameras to lithuania.ts, so none lands twice', () => {
     expect(mapRecord({
       ...sampleRow,
@@ -99,6 +105,22 @@ describe('mapRecord', () => {
       feed_type: 'image',
       feed_url: 'https://eismoinfo.lt/eismoinfo-backend/image-provider/camera/last?id=1072',
     })).toBeNull();
+  });
+
+  it('leaves MLIT’s road cameras and the Seoul, Daegu, Semarang, Chungju, Ansan, Yogyakarta, Busan, Geoje, Sejong and Magelang streams to their own modules', () => {
+    for (const feed_url of [
+      'https://www.road-info-prvs.mlit.go.jp/roadinfo/img/doro_gazo/pc/{timestamp}/8110700105.jpeg',
+      'https://topiscctv1.eseoul.go.kr/edge13/ch11.stream/playlist.m3u8',
+      'https://carcctv.daegu.go.kr/live2/_definst_/ch101.stream/playlist.m3u8',
+      'https://livepantau.semarangkota.go.id/b770f0ca-ad57-4e83-9298-e1786c58207a/index.m3u8',
+      'https://its.chungju.go.kr:4443/live/cctv01.stream/playlist.m3u8',
+      'https://its.ansan.go.kr:50004/live/1070_FHD.stream/playlist.m3u8',
+      'https://cctvjss.jogjakota.go.id/atcs/ATCS_apmd.stream/playlist.m3u8',
+      'https://its-stream4.busan.go.kr:8443/rtplive/cctv_103.stream/playlist.m3u8',
+      'https://637bef0325205.streamlock.net/live/cctv30.stream/playlist.m3u8',
+      'https://sejongn2.kr/weblive/live/20221118000000002006/index.m3u8',
+      'https://dev.cctv.magelangkota.go.id/memfs/7df59214-0e5b-40df-b467-75a7857b0159.m3u8',
+    ]) expect(mapRecord({ ...sampleRow, feed_type: feed_url.endsWith('.m3u8') ? 'hls' : 'image', feed_url })).toBeNull();
   });
 
   it('falls back through name, city, then a placeholder', () => {
@@ -125,5 +147,26 @@ describe('sample', () => {
     const picked = sample(Array.from({ length: 100 }, (_, i) => i), 10);
     expect(picked[0]).toBe(0);
     expect(picked[picked.length - 1]).toBeGreaterThan(80);
+  });
+});
+
+describe('idsInBox', () => {
+  const index = {
+    ids: ['konya', 'balikesir', 'tbilisi', 'tehran', 'seoul'],
+    lats: [37.87, 39.65, 41.72, 35.69, 37.50],
+    lngs: [32.48, 27.88, 44.79, 51.39, 127.03],
+  };
+  const westAsia = { minLat: 5, maxLat: 56, minLng: 25, maxLng: 92 };
+
+  it('gives Turkey every camera in its box', () => {
+    expect(idsInBox(index, TURKEY_BOX)).toEqual(['konya', 'balikesir', 'tbilisi']);
+  });
+
+  it('leaves the Turkey box out of West Asia, so no camera is sent twice', () => {
+    expect(idsInBox(index, westAsia, TURKEY_BOX)).toEqual(['tehran']);
+  });
+
+  it('copes with a missing index', () => {
+    expect(idsInBox(undefined, TURKEY_BOX)).toEqual([]);
   });
 });

@@ -10,8 +10,9 @@
  */
 import type { Call, CallResult } from './protocol';
 import { FIND_LAYERS, LAYERS, PANELS, SOURCES, find, frame, loaded, scan, type Bounds, type Entity, type FindLayer, type Point } from './catalog';
-import { countWords, describeFrame, describeWatch, forModel, type FrameAnalysis, type WatchSummary } from '../../vision/analysis';
+import { countWords, describeFrame, describeWatch, forModel, vehiclesIn, type FrameAnalysis, type WatchSummary } from '../../vision/analysis';
 import { sourceOf, type VisionCamera } from '../../vision/source';
+import { WALL_MAX } from '../../camera-wall';
 import { haversine } from '../../geo';
 import { RECON_GEOLOCATABLE, RECON_LABEL, RECON_TOOLS, reconFields, reconRequest, reconToolId } from './recon';
 
@@ -41,8 +42,36 @@ export interface Site {
   workspace?(o: { open?: boolean; view?: WorkspaceView }): { ok: true; summary: string } | { ok: false; error: string };
   /** Open an object of the current forecast by name. */
   select?(name: string): { ok: true; summary: string } | { ok: false; error: string };
-  /** Open a camera for the reader and look through it with the built-in analysis: one frame, or `watch` seconds of them. */
+  /**
+   * Open a camera for the reader and look through it with the built-in
+   * analysis: one frame, or `watch` seconds of them. Several asked for at once
+   * open side by side on the camera wall and are looked through together.
+   */
   camera?(camera: CameraRecord, watch: number): Promise<{ analysis: FrameAnalysis; watch?: WatchSummary }>;
+  /** The ArcGIS panel's lidar terrain tools. */
+  terrain?: TerrainBridge;
+}
+
+export type TerrainAnalysis = 'elevation' | 'drainage' | 'cutfill';
+export const RELIEF_MODES = ['hillshade', 'tinted', 'color', 'slope', 'contour2', 'contour5'] as const;
+
+/** What the page's terrain tools offer the assistant; rings and lines are [lng, lat]. */
+export interface TerrainBridge {
+  relief(o: { mode?: typeof RELIEF_MODES[number]; opacity?: number; off?: boolean }): string;
+  profile(line: [number, number][]): Promise<{ lengthMi: number; startFt: number; endFt: number; lowFt: number; highFt: number; climbFt: number; dropFt: number; gradePct: number }>;
+  field(ring: [number, number][], analysis: TerrainAnalysis, ratio?: number): Promise<object>;
+  coverage(lat: number, lng: number): Promise<string | null>;
+  rain3d(): boolean;
+  /** Lift a box (west, south, east, north) out of the map into its own 3D tab. */
+  cutout(box: [number, number, number, number], water?: 'rain' | 'flow' | 'flood' | null): { path: string; label: string; opened: boolean; error?: string };
+  clear(): void;
+}
+
+/** A square of `sizeM` metres a side around a point, as a closed [lng, lat] ring. */
+export function squareRing(at: Point, sizeM: number): [number, number][] {
+  const h = sizeM / 2;
+  const dLat = h / 111_320, dLng = h / (111_320 * Math.cos(at.lat * Math.PI / 180));
+  return [[at.lng - dLng, at.lat - dLat], [at.lng + dLng, at.lat - dLat], [at.lng + dLng, at.lat + dLat], [at.lng - dLng, at.lat + dLat], [at.lng - dLng, at.lat - dLat]];
 }
 
 /** A camera as the page holds it. */
@@ -164,6 +193,77 @@ export function camerasIn(data: Record<string, unknown>): CameraRecord[] {
   return out;
 }
 
+/**
+ * Several cameras at once, for the camera tool: opened side by side on the
+ * reader's camera wall and looked through together, each counted on the
+ * reader's device. The model hears what they add up to, which is busiest, and
+ * each camera in brief; the reader gets one card with a line per camera.
+ */
+async function lookThroughSeveral(site: Site, picked: { cam: CameraRecord; km?: number }[], players: number, watch: number, place: Place | null): Promise<Outcome> {
+  const view = frame(picked.map(p => ({ lat: p.cam.lat, lng: p.cam.lng })), 14);
+  if (view) site.flyTo(view.lat, view.lng, Math.min(14, view.zoom));
+  const settled = await Promise.allSettled(picked.map(p => site.camera!(p.cam, watch)));
+  const seen = settled.map((r, i) => ({
+    ...picked[i],
+    name: picked[i].cam.name || 'Camera',
+    where: [picked[i].cam.city, picked[i].cam.country].filter(Boolean).join(', '),
+    out: r.status === 'fulfilled' ? r.value : null,
+    error: r.status === 'rejected' ? (r.reason instanceof Error ? r.reason.message : 'could not be analysed') : '',
+  }));
+  const looked = seen.filter(s => s.out);
+  if (!looked.length) return fail('camera', `None of the ${picked.length} cameras could be analysed: ${seen[0].error}`);
+
+  const inView: Record<string, number> = {};
+  for (const s of looked) for (const [label, n] of Object.entries(s.out!.analysis.counts)) inView[label] = (inView[label] ?? 0) + (n ?? 0);
+  const vehicles = looked.reduce((n, s) => n + vehiclesIn(s.out!.analysis.counts), 0);
+  const people = inView.person ?? 0;
+  const streams = looked.map(s => s.out!.watch?.seen).filter((x): x is NonNullable<WatchSummary['seen']> => x !== undefined);
+  const passed = streams.length ? {
+    vehicles: streams.reduce((n, t) => n + t.vehicles, 0), moving: streams.reduce((n, t) => n + t.moving, 0),
+    standing: streams.reduce((n, t) => n + t.standing, 0), people: streams.reduce((n, t) => n + t.people, 0), streams: streams.length,
+  } : null;
+  const busiest = looked.reduce((b, s) => (vehiclesIn(s.out!.analysis.counts) > vehiclesIn(b.out!.analysis.counts) ? s : b));
+  const busiestN = vehiclesIn(busiest.out!.analysis.counts);
+
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  const near = place ? ` near ${place.name}` : '';
+  const summary = [
+    `${looked.length} cameras${near}, looked at together: ${plural(vehicles, 'vehicle', 'vehicles')} and ${plural(people, 'person', 'people')} in view in all`,
+    passed ? `; ${plural(passed.vehicles, 'vehicle', 'vehicles')} counted passing over ${watch} s on ${plural(passed.streams, 'live stream', 'live streams')}` : '',
+    busiestN ? `. Busiest: ${busiest.name} (${busiestN})` : '',
+    looked.length < seen.length ? `. ${seen.length - looked.length} could not be read` : '',
+    players ? `. Skipped ${plural(players, 'web player', 'web players')}, whose pictures cannot be read` : '',
+  ].join('');
+
+  return ok('camera', summary, {
+    in_all: {
+      cameras: looked.length, vehicles, people, in_view: inView,
+      ...(passed ? { seen_over_the_watch: passed } : {}),
+    },
+    cameras: seen.map(s => ({
+      id: s.cam.id, name: s.name, ...(s.where ? { where: s.where } : {}), ...(s.km !== undefined ? { km: s.km } : {}),
+      lat: Math.round(s.cam.lat * 1e4) / 1e4, lng: Math.round(s.cam.lng * 1e4) / 1e4,
+      ...(s.out ? {
+        frame_at: s.out.analysis.at, in_view: s.out.analysis.counts, vehicles: vehiclesIn(s.out.analysis.counts), light: s.out.analysis.light,
+        ...(s.out.analysis.colours ? { vehicle_colours: s.out.analysis.colours } : {}),
+        ...(s.out.watch ? { watch: {
+          frames: s.out.watch.frames, vehicles: s.out.watch.vehicles, trend: s.out.watch.trend,
+          ...(s.out.watch.seen ? { seen_over_the_watch: { vehicles: s.out.watch.seen.vehicles, moving: s.out.watch.seen.moving, standing: s.out.watch.seen.standing, people: s.out.watch.seen.people } } : {}),
+        } } : {}),
+      } : { error: s.error }),
+    })),
+    detector: 'OSIRIS built-in detector (YOLOX-nano), on each camera. Counts what is clearly visible; small, distant, dark or hidden objects are missed, so treat counts as a floor.',
+  }, {
+    kind: 'camera', title: `${looked.length} cameras${near}`,
+    subtitle: `${plural(vehicles, 'vehicle', 'vehicles')} · ${plural(people, 'person', 'people')} in view in all${passed ? ` · ${passed.vehicles} counted passing` : ''}`,
+    items: seen.map(s => ({
+      label: s.name,
+      detail: s.out ? `${describeFrame(s.out.analysis)}${s.out.watch ? `; ${describeWatch(s.out.watch)}` : ''}` : s.error,
+      lat: s.cam.lat, lng: s.cam.lng,
+    })),
+  });
+}
+
 /** Flattens the page's markets bag into quotes. */
 export function quotesOf(markets: unknown): { name: string; symbol: string; group: string; price: number; change: number | null; currency: string }[] {
   if (!markets || typeof markets !== 'object') return [];
@@ -276,29 +376,42 @@ export async function runCall(call: Call, site: Site, signal?: AbortSignal): Pro
       if (off.length) site.setLayers(off, []);
       if (!(await waitForData(site, 'cameras', signal))) return fail('camera', 'The cameras have not loaded yet; try again in a moment');
       const all = camerasIn(site.data());
-      const id = str(a.id, 200);
-      let cam: CameraRecord | undefined;
-      let km: number | undefined;
-      if (id) {
-        cam = all.find(c => c.id === id);
-        if (!cam) return fail('camera', `No camera with id "${id}". Use find with layer cameras for ids`);
+      // One camera, several by id, or the nearest few to a place: up to a full camera wall at once.
+      const ids = [...new Set([a.id, ...(Array.isArray(a.ids) ? a.ids : typeof a.ids === 'string' ? a.ids.split(',') : [])].map(x => str(x, 200)).filter(Boolean))].slice(0, WALL_MAX);
+      let picked: { cam: CameraRecord; km?: number }[] = [];
+      let place: Place | null = null;
+      if (ids.length) {
+        for (const id of ids) {
+          const cam = all.find(c => c.id === id);
+          if (!cam) return fail('camera', `No camera with id "${id}". Use find with layer cameras for ids`);
+          picked.push({ cam });
+        }
       } else if (a.near !== undefined && a.near !== null && a.near !== '') {
-        const place = await placeOf(site, a.near);
+        place = await placeOf(site, a.near);
         if (!place) return fail('camera', `Could not find "${str(a.near)}" on the map`);
+        const at = place;
         const radius = numIn(a.radius_km, 1, 300) ?? 30;
-        const near = all
+        const count = Math.round(numIn(a.count, 1, WALL_MAX) ?? 1);
+        picked = all
           .filter(c => sourceOf(c))
-          .map(c => ({ c, km: haversine([place.lng, place.lat], [c.lng, c.lat]) }))
+          .map(c => ({ cam: c, km: haversine([at.lng, at.lat], [c.lng, c.lat]) }))
           .filter(x => x.km <= radius)
-          .sort((x, y) => x.km - y.km)[0];
-        if (!near) return fail('camera', `No camera that can be analysed within ${radius} km of ${place.name}`);
-        cam = near.c;
-        km = Math.round(near.km * 10) / 10;
+          .sort((x, y) => x.km - y.km)
+          .slice(0, count)
+          .map(x => ({ cam: x.cam, km: Math.round(x.km * 10) / 10 }));
+        if (!picked.length) return fail('camera', `No camera that can be analysed within ${radius} km of ${place.name}`);
       } else {
-        return fail('camera', 'Give a camera id (from find) or near: a place');
+        return fail('camera', 'Give a camera id (from find), ids for several, or near: a place');
       }
-      if (!sourceOf(cam)) return fail('camera', `${cam.name ?? 'That camera'} is a web player, so its picture cannot be read. Try another camera nearby`);
+      const players = picked.filter(p => !sourceOf(p.cam));
+      if (players.length === picked.length) {
+        return fail('camera', players.length === 1
+          ? `${players[0].cam.name ?? 'That camera'} is a web player, so its picture cannot be read. Try another camera nearby`
+          : 'Those cameras are web players, so their pictures cannot be read. Try others nearby');
+      }
       const watch = numIn(a.watch_seconds, 0, 60) ?? 0;
+      if (picked.length > 1) return lookThroughSeveral(site, picked.filter(p => sourceOf(p.cam)), players.length, watch, place);
+      const { cam, km } = picked[0];
       site.flyTo(cam.lat, cam.lng, 14);
       let looked: { analysis: FrameAnalysis; watch?: WatchSummary };
       try {
@@ -457,8 +570,115 @@ export async function runCall(call: Call, site: Site, signal?: AbortSignal): Pro
       return out.ok ? ok('select', out.summary) : fail('select', out.error);
     }
 
+    case 'terrain': return runTerrain(a, site);
+
     case 'clear':
       site.highlight(null);
       return ok('clear', 'Cleared the highlights');
   }
+}
+
+interface FieldOut {
+  acres: number; lowFt: number; highFt: number; reliefFt: number; lidar: string;
+  drainage?: { outlets: { acres: number; lat: number; lng: number }[]; standingWaterAcres: number; standingWaterYd3: number };
+  cutfill?: { cutYd3: number; fillYd3: number; cutToFill: number; cutPerAcreYd3: number; sections: { slopePct: number; headingDeg: number }[] };
+}
+
+async function runTerrain(a: Record<string, unknown>, site: Site): Promise<Outcome> {
+  const t = site.terrain;
+  if (!t) return fail('terrain', 'The terrain tools are not available here');
+  const op = str(a.do ?? a.action ?? a.op, 20).toLowerCase();
+  const failed = (e: unknown) => fail('terrain', e instanceof Error ? e.message : 'The lidar service did not answer');
+
+  if (op === 'relief') {
+    const mode = RELIEF_MODES.find(m => m === str(a.mode, 20).toLowerCase());
+    const opacity = numIn(a.opacity, 0, 1) ?? undefined;
+    return ok('terrain', t.relief({ mode, opacity, off: a.off === true || a.off === 'true' || opacity === 0 }));
+  }
+
+  if (op === 'profile') {
+    let line: Point[] = Array.isArray(a.points) ? (a.points.map(point).filter(Boolean) as Point[]) : [];
+    if (line.length < 2) {
+      const from = await placeOf(site, a.from), to = await placeOf(site, a.to);
+      if (!from || !to) return fail('terrain', 'A profile needs from and to (places or coordinates), or two or more points');
+      line = [from, to];
+    }
+    try {
+      const out = await t.profile(line.map(p => [p.lng, p.lat]));
+      const mid = line[Math.floor(line.length / 2)];
+      site.flyTo(mid.lat, mid.lng, out.lengthMi > 20 ? 9 : out.lengthMi > 3 ? 12 : 14);
+      return ok('terrain', `Profile ${out.lengthMi} mi: ${out.startFt} ft to ${out.endFt} ft, low ${out.lowFt}, high ${out.highFt}, climb ${out.climbFt} ft, drop ${out.dropFt} ft, grade ${out.gradePct}%`, out,
+        { kind: 'show', title: 'Elevation profile', items: [
+          { label: 'Length', value: `${out.lengthMi} mi` }, { label: 'Start → end', value: `${out.startFt} → ${out.endFt} ft` },
+          { label: 'Low / high', value: `${out.lowFt} / ${out.highFt} ft` }, { label: 'Climb / drop', value: `${out.climbFt} / ${out.dropFt} ft` },
+          { label: 'Grade', value: `${out.gradePct}%`, lat: mid.lat, lng: mid.lng },
+        ] });
+    } catch (e) { return failed(e); }
+  }
+
+  if (op === 'field') {
+    const analysis: TerrainAnalysis = a.analysis === 'drainage' || a.analysis === 'cutfill' ? a.analysis : 'elevation';
+    let ring: [number, number][] = Array.isArray(a.points) ? (a.points.map(point).filter(Boolean) as Point[]).map(p => [p.lng, p.lat] as [number, number]) : [];
+    if (ring.length < 3) {
+      const at = await placeOf(site, a.near ?? a.at ?? a.place);
+      if (!at) return fail('terrain', 'A field needs 3 or more corner points, or near (a place or coordinates) with size_m');
+      ring = squareRing(at, numIn(a.size_m ?? a.size, 50, 3000) ?? 400);
+    }
+    const ratio = numIn(a.ratio, 0.5, 3) ?? undefined;
+    const corners = ring.length > 3 && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1] ? ring.slice(0, -1) : ring;
+    const c = corners.reduce((m, [lng, lat]) => ({ lng: m.lng + lng / corners.length, lat: m.lat + lat / corners.length }), { lng: 0, lat: 0 });
+    site.setView({ style: 'satellite' });
+    site.flyTo(c.lat, c.lng, 15);
+    try {
+      const out = await t.field(ring, analysis, ratio) as unknown as FieldOut;
+      const head = `${out.acres} ac, ${out.lowFt}–${out.highFt} ft (${out.reliefFt} ft relief), ${out.lidar}`;
+      const items: Card['items'] = [{ label: 'Area', value: `${out.acres} ac`, lat: c.lat, lng: c.lng }, { label: 'Elevation', value: `${out.lowFt}–${out.highFt} ft` }, { label: 'Lidar', detail: out.lidar }];
+      let tail = '';
+      if (out.drainage) {
+        const d = out.drainage;
+        tail = `; ${d.outlets.length} outlet(s)${d.outlets.length ? ` (${d.outlets.map(o => `${o.acres} ac`).join(', ')})` : ''}; water stands on ${d.standingWaterAcres} ac (${d.standingWaterYd3} yd³)`;
+        items.push({ label: 'Standing water', value: `${d.standingWaterAcres} ac`, detail: `${d.standingWaterYd3.toLocaleString()} yd³` });
+        d.outlets.slice(0, 5).forEach((o, k) => items.push({ label: `Outlet ${k + 1}`, value: `${o.acres} ac`, lat: o.lat, lng: o.lng }));
+      }
+      if (out.cutfill) {
+        const f = out.cutfill;
+        const s0 = f.sections[0];
+        tail = `; cut ${f.cutYd3} yd³, fill ${f.fillYd3} yd³ (cut:fill ${f.cutToFill}, ${f.cutPerAcreYd3} yd³/ac)${s0 ? `, best-fit slope ${s0.slopePct}% toward ${s0.headingDeg}°` : ''}`;
+        items.push({ label: 'Cut', value: `${f.cutYd3.toLocaleString()} yd³` }, { label: 'Fill', value: `${f.fillYd3.toLocaleString()} yd³` });
+        if (s0) items.push({ label: 'Design slope', value: `${s0.slopePct}% → ${s0.headingDeg}°` });
+      }
+      return ok('terrain', `Field: ${head}${tail}`.slice(0, 400), out, { kind: 'show', title: `Field ${analysis === 'cutfill' ? 'cut / fill' : analysis}`, items });
+    } catch (e) { return failed(e); }
+  }
+
+  if (op === 'coverage') {
+    const at = await placeOf(site, a.near ?? a.at ?? a.place);
+    if (!at) return fail('terrain', 'Coverage needs near: a place or coordinates');
+    try {
+      const text = await t.coverage(at.lat, at.lng);
+      return ok('terrain', text ? `Lidar at ${at.lat.toFixed(4)}, ${at.lng.toFixed(4)}: ${text}` : `No USGS lidar flight covers ${at.lat.toFixed(4)}, ${at.lng.toFixed(4)}`);
+    } catch (e) { return failed(e); }
+  }
+
+  if (op === 'cutout') {
+    const pts: Point[] = Array.isArray(a.points) ? (a.points.map(point).filter(Boolean) as Point[]) : [];
+    let box: [number, number, number, number];
+    if (pts.length >= 2) {
+      box = [Math.min(...pts.map(p => p.lng)), Math.min(...pts.map(p => p.lat)), Math.max(...pts.map(p => p.lng)), Math.max(...pts.map(p => p.lat))];
+    } else {
+      const at = await placeOf(site, a.near ?? a.at ?? a.place);
+      if (!at) return fail('terrain', 'A cut-out needs near (a place or coordinates) with size_m, or two or more corner points');
+      const ring = squareRing(at, numIn(a.size_m ?? a.size, 100, 50_000) ?? 2000);
+      box = [ring[0][0], ring[0][1], ring[2][0], ring[2][1]];
+    }
+    const water = a.water === 'rain' || a.water === 'flow' || a.water === 'flood' ? a.water : null;
+    const c = t.cutout(box, water);
+    if (c.error) return fail('terrain', c.error);
+    site.flyTo((box[1] + box[3]) / 2, (box[0] + box[2]) / 2, 13);
+    return ok('terrain', `Cut-out ${c.label} ${c.opened ? 'opened in a new tab' : 'ready; the browser held the tab back, so the reader opens it from the Terrain panel'}: ${c.path}`, c);
+  }
+
+  if (op === 'rain3d') return t.rain3d() ? ok('terrain', 'Opened the field in 3D and started a 2 in/hr, one-hour storm') : fail('terrain', 'Analyse a field first (terrain do: field)');
+  if (op === 'clear') { t.clear(); return ok('terrain', 'Cleared the field, profile and relief'); }
+  return fail('terrain', 'do is one of relief, profile, field, coverage, rain3d, cutout, clear');
 }

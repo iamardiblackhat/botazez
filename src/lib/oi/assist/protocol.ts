@@ -17,7 +17,7 @@
 import { extractJson } from '../parse';
 import { FIND_LAYERS, LAYERS, PANELS, SOURCES } from './catalog';
 
-export const TOOL_NAMES = ['go_to', 'layers', 'find', 'scan', 'camera', 'highlight', 'show', 'markets', 'open', 'map_view', 'recon', 'forecast', 'workspace', 'select', 'clear'] as const;
+export const TOOL_NAMES = ['go_to', 'layers', 'find', 'scan', 'camera', 'highlight', 'show', 'markets', 'open', 'map_view', 'recon', 'forecast', 'workspace', 'select', 'terrain', 'clear'] as const;
 export type ToolName = typeof TOOL_NAMES[number];
 
 /** What the reader asked OI to concentrate on. Auto lets the model choose. */
@@ -76,8 +76,8 @@ ${finds}
 scan {layers?: string[]}
   Count and summarise everything live in the part of the map in view now, layer by layer, with the biggest few of each. Use it for "what am I looking at", "what is happening here". Results come back to you.
 
-camera {id?: string, near?: string | {lat, lng}, radius_km?: number, watch_seconds?: 0-60}
-  Look through a live public camera with OSIRIS's built-in image analysis. It opens the camera for the reader and counts what is in view (people, cars, trucks, buses, motorbikes, bicycles, boats, trains, aircraft) and how light it is; with watch_seconds it follows the feed that long and reports how the counts and the movement changed. Give a camera's id from find (layer cameras), or near: a place, for the nearest camera that can be analysed (radius default 30 km). Results come back to you; when your model can read images, the frame itself is attached too. Use it for "how busy is…", "is there traffic, a crowd, snow or flooding at…", "what does it look like at… right now". One camera per call; a watch of 20 to 30 seconds shows whether traffic is moving.
+camera {id?: string, ids?: string[], near?: string | {lat, lng}, count?: 1-8, radius_km?: number, watch_seconds?: 0-60}
+  Look through live public cameras with OSIRIS's built-in image analysis. It opens each camera for the reader and counts what is in view (people, cars, trucks, buses, motorbikes, bicycles, boats, trains, aircraft) and how light it is; with watch_seconds it follows the feeds that long and reports how the counts and the movement changed, and on live streams how many vehicles passed. Give a camera's id from find (layer cameras), ids for up to 8 cameras, or near: a place, for the nearest camera that can be analysed (radius default 30 km), with count for the nearest few (up to 8). Several cameras open side by side on the reader's camera wall and are looked through at the same time, all in one call: you get what they add up to, the busiest, and each camera in brief. Use several to compare places, cover a junction or a route from more than one angle, or say how busy a city is. Results come back to you; when your model can read images, the frames are attached too (up to 4). Use it for "how busy is…", "is there traffic, a crowd, snow or flooding at…", "what does it look like at… right now". For several cameras make one call with ids or count, not one call each (calls run one after another); a watch of 20 to 30 seconds shows whether traffic is moving.
 
 highlight {points: [{lat, lng, label}], area?: {lat, lng, radius_km, label}, frame?: boolean}
   Mark places on the map with labels, and optionally a circle around an area. frame (default true) moves the camera to them.
@@ -105,6 +105,17 @@ workspace {open?: boolean, view?: "globe"|"graph"|"timeline"|"table"}
 
 select {name}
   Open an object of the current forecast by name: an actor, a simulated world ("World A"), an event, a source, a scenario or a signpost (see the forecast's objects in CONTEXT). It opens in the object view and lights up on the globe and in the graph.
+
+terrain {do: "relief"|"profile"|"field"|"coverage"|"rain3d"|"cutout"|"clear", …}
+  USGS 3DEP lidar — bare-earth elevation at 1 m wherever a lidar flight exists in the United States — through the ArcGIS panel's terrain tools. Results come back to you, in feet, acres and cubic yards.
+    relief {mode?: "hillshade"|"tinted"|"color"|"slope"|"contour2"|"contour5", opacity?: 0-1, off?: true}: shade the map with lidar relief (visible from about zoom 8 in).
+    profile {from: place | {lat, lng}, to: place | {lat, lng}} or {points: [{lat, lng}, …]}: elevation along a line — length, start and end, low, high, climb, drop, overall grade. Drawn on the map with a chart in the panel.
+    field {points: [{lat, lng}, … at least 3 corners]} or {near: place | {lat, lng}, size_m?: 50-3000}, analysis?: "elevation"|"drainage"|"cutfill", ratio?: target cut:fill (default 1.2): download the lidar for an area (up to 3,000 acres) and analyse it. elevation: acres, low, high, relief. drainage: where water leaves the field (outlets, each with the acres draining to it) and where it stands after rain (acres, cubic yards). cutfill: grade it to a best-fit plane — cut and fill in cubic yards, cut per acre, max cut and fill, slope and the heading water runs. Drawn on the map on satellite imagery. Takes 10 to 60 seconds.
+    coverage {near: place | {lat, lng}}: whether lidar covers a place, which project, when it was flown and its quality level.
+    rain3d {}: open the analysed field in 3D on its own screen and run a 2 in/hr, one-hour storm over it.
+    cutout {near: place | {lat, lng}, size_m?: 100-50000 (default 2000)} or {points: [{lat, lng}, … two or more corners]}: lift a box of the map out into its own browser tab, in 3D (satellite imagery on lidar in the US, 30 m terrain elsewhere), with the CCTV cameras and network C2 hosts inside it. water?: "rain" (opens with a storm running over the ground, to see where water runs and pools) | "flow" (the paths water takes downhill and where it stands) | "flood" (a water level to raise). Works anywhere in the world. Gives back the link.
+    clear {}: remove the field, profile and relief.
+  Use it for elevation, slope, drainage, flooding of a field or site, earthwork, land levelling and "how high/low is…" questions in the US.
 
 clear {}
   Remove your highlights from the map.`;

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { GET, parseCandles, RANGES } from './handler';
+import { GET, parseCandles, RANGES } from './route';
 
 afterEach(() => vi.unstubAllGlobals());
 

@@ -30,11 +30,9 @@ interface SearchBarProps {
   onDirections?: (place: PlaceLike) => void;
   /** Inside another container (the phone drawer): no frame of its own. */
   embedded?: boolean;
-  /** Persistent dashboard search stays compact until focused. */
-  compact?: boolean;
 }
 
-/** How close to fly for each kind /api/geosearch returns. */
+/** How close to fly for each kind of place. */
 const ZOOM_BY_KIND: Record<string, number> = {
   address: 18,
   street: 16,
@@ -55,11 +53,10 @@ const parseCoords = (s: string): { lat: number; lng: number } | null => {
   return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180 ? { lat, lng } : null;
 };
 
-export default function SearchBar({ onLocate, center = null, onClose, onDirections, embedded = false, compact = false }: SearchBarProps) {
+export default function SearchBar({ onLocate, center = null, onClose, onDirections, embedded = false }: SearchBarProps) {
   const [value, setValue] = useState('');
   const [results, setResults] = useState<Hit[]>([]);
   const [loading, setLoading] = useState(false);
-  const [searchError, setSearchError] = useState('');
   // The query the current results answer, so "no results" is never shown for a search still on its way.
   const [answered, setAnswered] = useState('');
   const [selected, setSelected] = useState(0);
@@ -72,7 +69,7 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
   const boxRef = useRef<HTMLDivElement>(null);
   const listId = useId();
 
-  useEffect(() => { if (compact) return; const t = setTimeout(() => inputRef.current?.focus(), 50); return () => clearTimeout(t); }, [compact]);
+  useEffect(() => { const t = setTimeout(() => inputRef.current?.focus(), 50); return () => clearTimeout(t); }, []);
 
   // Ctrl+F / ⌘F while open: back to the box, with what is in it selected.
   useEffect(() => {
@@ -93,7 +90,7 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
     if (!onClose || embedded) return;
     const handler = (e: MouseEvent) => {
       const t = e.target as Element | null;
-      if (boxRef.current?.contains(t as Node) || t?.closest('[data-search-toggle], [data-panel-controls]')) return;
+      if (boxRef.current?.contains(t as Node) || t?.closest('[data-search-toggle]')) return;
       onClose();
     };
     document.addEventListener('mousedown', handler);
@@ -107,8 +104,6 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
 
   const search = useCallback((q: string) => {
     setValue(q);
-    setSearchError('');
-    abortRef.current?.abort();
     setSelected(0);
     if (timerRef.current) clearTimeout(timerRef.current);
 
@@ -122,11 +117,12 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
     }
     if (q.trim().length < 2) { abortRef.current?.abort(); setResults([]); setLoading(false); setAnswered(q); return; }
 
-    /* Photon from the browser, Nominatim only through our own route (see
-       lib/geosearch.ts). It sends where the map is looking, so "Notre-Dame"
-       over Montreal is the basilica rather than a village in Normandy, and
-       abandons the lookup for an earlier keystroke, so a slow reply for "Par"
-       can never land after the one for "Paris". */
+    /* The built-in place list at once, then the deployment's own geocoder,
+       or Wikipedia and Wikidata from the browser (see lib/geosearch.ts). It
+       sends where the map is looking, so "Notre-Dame" over Montreal is the
+       basilica rather than a village in Normandy, and abandons the lookup for
+       an earlier keystroke, so a slow reply for "Par" can never land after
+       the one for "Paris". */
     setLoading(true);
     timerRef.current = setTimeout(async () => {
       abortRef.current?.abort();
@@ -143,7 +139,6 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
         // An abandoned lookup is not a failure; the newer one owns the list.
         if (ctrl.signal.aborted) return;
         setResults([]);
-        setSearchError('Search services are unavailable. Retry, or enter coordinates.');
       }
       setAnswered(q);
       setLoading(false);
@@ -208,10 +203,10 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
     }
   };
 
-  const noResults = !searchError && typing && !loading && answered === value && value.trim().length >= 2 && results.length === 0;
+  const noResults = typing && !loading && answered === value && value.trim().length >= 2 && results.length === 0;
 
   return (
-    <div ref={boxRef} className={embedded ? `flex flex-col ${compact ? 'dashboard-search-compact' : ''}` : 'glass-panel tool-glass relative overflow-hidden flex flex-col max-h-[min(72vh,600px)]'}>
+    <div ref={boxRef} className={embedded ? 'flex flex-col' : 'glass-panel tool-glass relative overflow-hidden flex flex-col max-h-[min(72vh,600px)]'}>
       {!embedded && <span aria-hidden className="absolute inset-x-0 top-0 h-px z-10" style={{ background: 'linear-gradient(90deg, transparent, rgba(var(--gold-rgb),0.7) 30%, rgba(var(--gold-rgb),0.7) 70%, transparent)' }} />}
 
       {/* ── the box ── */}
@@ -222,7 +217,7 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
           value={value}
           onChange={e => search(e.target.value)}
           onKeyDown={onKeyDown}
-          placeholder={embedded ? 'Place or coordinates' : 'Search places, addresses or coordinates'}
+          placeholder="Search places, addresses or coordinates"
           aria-label="Search places"
           role="combobox"
           aria-expanded={items.length > 0}
@@ -287,7 +282,6 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
           </div>
         )}
 
-        {searchError && <div role="status" className="px-4 py-5 text-sm text-[var(--text-primary)]"><p>{searchError}</p><button type="button" onClick={() => search(value)} className="mt-3 rounded-lg border border-[var(--border-cyan)] px-3 py-2 text-[var(--cyan-primary)]">Retry search</button></div>}
         {noResults && (
           <div role="status" className="flex flex-col items-center text-center px-6 py-8">
             <span className="w-11 h-11 rounded-full flex items-center justify-center border border-[var(--border-secondary)] bg-white/[0.02]">
@@ -325,9 +319,12 @@ export default function SearchBar({ onLocate, center = null, onClose, onDirectio
             <span className="flex items-center gap-1"><Key>Esc</Key> close</span>
           </span>
         )}
-        <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer" className="ml-auto hover:text-[var(--gold-light)] transition-colors">
-          © OpenStreetMap
-        </a>
+        <span className="ml-auto whitespace-nowrap" title="Places from OpenStreetMap, Wikipedia, Wikidata and GeoNames">
+          © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener noreferrer" className="hover:text-[var(--gold-light)] transition-colors">OpenStreetMap</a>
+          {' · '}<a href="https://www.wikipedia.org/" target="_blank" rel="noopener noreferrer" className="hover:text-[var(--gold-light)] transition-colors">Wikipedia</a>
+          {' · '}<a href="https://www.wikidata.org/" target="_blank" rel="noopener noreferrer" className="hover:text-[var(--gold-light)] transition-colors">Wikidata</a>
+          {' · '}<a href="https://www.geonames.org/" target="_blank" rel="noopener noreferrer" className="hover:text-[var(--gold-light)] transition-colors">GeoNames</a>
+        </span>
       </div>
     </div>
   );

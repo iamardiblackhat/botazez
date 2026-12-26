@@ -152,29 +152,25 @@ export default function GlobalStatusBar({ revealed = true }: { revealed?: boolea
         <div className="flex-shrink-0 h-full flex items-center pointer-events-auto">
           {/* Discord — highlighted */}
           <a href="https://discord.gg/EPaFD5FFKf" target="_blank" rel="noopener noreferrer"
-            aria-label="Join Discord community"
-            title="Join Discord community"
             className="h-full px-3 flex items-center gap-1.5 bg-[#5865F2]/10 hover:bg-[#5865F2]/25 border-r border-white/[0.04] transition-all duration-200 group"
           >
             <DiscordIcon />
           </a>
           {/* X / Twitter */}
           <a href="https://x.com/soulsimplifai" target="_blank" rel="noopener noreferrer"
-            aria-label="Follow on X"
-            title="Follow on X"
             className="h-full px-2.5 flex items-center gap-1.5 text-white/40 hover:text-white hover:bg-white/[0.04] border-r border-white/[0.04] transition-all duration-200"
           >
             <XIcon />
           </a>
           {/* Documentation & API reference */}
-          <Link href="/docs" prefetch title="Documentation & API Reference" aria-label="Docs — Documentation & API Reference"
+          <Link href="/docs" prefetch title="Documentation & API Reference" aria-label="Documentation & API Reference"
             className="h-full px-3 flex items-center gap-1.5 bg-[var(--gold-primary)]/10 text-[var(--gold-primary)]/80 hover:text-[var(--gold-primary)] hover:bg-[var(--gold-primary)]/25 border-r border-white/[0.04] transition-all duration-200"
           >
             <DocsIcon />
             <span className="text-[9px] font-bold tracking-[0.15em] uppercase">Docs</span>
           </Link>
           {/* Data & privacy — what leaves this instance, and when */}
-          <Link href="/privacy" title="Data & Privacy" aria-label="Privacy — Data and Privacy"
+          <Link href="/privacy" title="Data & Privacy" aria-label="Data and Privacy"
             className="h-full px-3 hidden sm:flex items-center text-white/40 hover:text-white hover:bg-white/[0.04] border-r border-white/[0.04] transition-all duration-200"
           >
             <span className="text-[9px] font-bold tracking-[0.15em] uppercase">Privacy</span>
@@ -223,7 +219,7 @@ export default function GlobalStatusBar({ revealed = true }: { revealed?: boolea
           {/* Status indicator */}
           <div className="h-full px-3 flex items-center gap-1.5">
             <div className="w-1.5 h-1.5 rounded-full bg-[#00E676] animate-pulse" />
-            <span className="text-[#00E676]/70 text-[9px] tracking-[0.2em]">WORKSPACE</span>
+            <span className="text-[#00E676]/70 text-[9px] tracking-[0.2em]">ONLINE</span>
           </div>
         </div>
       </div>

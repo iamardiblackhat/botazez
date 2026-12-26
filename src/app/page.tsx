@@ -1,9 +1,9 @@
 'use client';
 
-import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
+import { useEffect, useLayoutEffect, useState, useRef, useCallback, useMemo } from 'react';
 import dynamic from 'next/dynamic';
 import { motion, AnimatePresence } from 'framer-motion';
-import { Layers, BarChart3, Newspaper, Search, X, Globe, MapPinned, Route, Radar, Satellite, Moon, ExternalLink, AlertTriangle, Activity, Database, Wifi, Play, Network, Crosshair, Bluetooth, Pentagon, Radio , PenLine, Orbit, SlidersHorizontal } from 'lucide-react';
+import { Layers, BarChart3, Newspaper, Search, X, Globe, MapPinned, Route, Radar, Satellite, Moon, ExternalLink, AlertTriangle, Activity, Database, Wifi, Play, Network, Crosshair, Bluetooth, Pentagon, Radio , PenLine, Orbit, Mountain } from 'lucide-react';
 import { type TerrainStatus } from '@/lib/map-terrain';
 import { loadCameraCatalog, mergeCameraCatalog } from '@/lib/camera-catalog';
 import IntelFeed from '@/components/IntelFeed';
@@ -29,27 +29,25 @@ import ArcGISPanel from '@/components/ArcGISPanel';
 const OsirisMap = dynamic(() => import('@/components/OsirisMap'), { ssr: false });
 const LayerPanel = dynamic(() => import('@/components/LayerPanel'));
 const SpaceCam = dynamic(() => import('@/components/SpaceCam'), { ssr: false });
-const CameraViewer = dynamic(() => import('@/components/CameraViewer'));
+const CameraWall = dynamic(() => import('@/components/CameraWall'));
 const OsintPanel = dynamic(() => import('@/components/OsintPanel'));
 const OiPanel = dynamic(() => import('@/components/OiPanel'));
 const DrawingToolbar = dynamic(() => import('@/components/DrawingToolbar'), { ssr: false });
 const DrawHud = dynamic(() => import('@/components/DrawHud'), { ssr: false });
+const FieldView3D = dynamic(() => import('@/components/lidar/FieldView3D'), { ssr: false });
+/** What the on-map drawing guide calls a shape a terrain tool asked for. */
+const LIDAR_DRAW_TITLE: Record<LidarPurpose, string> = { field: 'FIELD', profile: 'PROFILE', split: 'SPLIT LINE', cutout: 'CUT OUT' };
 // The measurement helpers are pure functions — importing them directly keeps
 // them out of the lazy chunk, so a finished polygon can be measured whether or
 // not the toolbar has loaded yet.
 import { toShape, queryRing, type DrawMode, type DrawnShape, type DrawProgress, type DrawResult } from '@/lib/draw';
 import { selectInPolygon } from '@/lib/aoi';
 import { pickLandingCity } from '@/lib/landing-cities';
-import { searchPlaces } from '@/lib/geosearch';
+import { placeAt, searchPlaces } from '@/lib/geosearch';
 import { diffSweep, appendEvents, type WatchBaseline, type WatchEvent } from '@/lib/watch';
 import { STORAGE_KEY, serializeShapes, deserializeShapes, shapesToGeoJSON, downloadFile } from '@/lib/aoi-export';
-import ArdiPanel from '@/components/ArdiPanel';
-import IntelligenceOverview from '@/components/IntelligenceOverview';
-import type { PublicCamera } from '@/components/CameraDirectory';
-import MapToolPanel from '@/components/MapToolPanel';
-import PanelControls, { PanelWindowContext } from '@/components/PanelControls';
-import { applyDashboardView, DASHBOARD_VIEWS } from '@/lib/dashboard-views';
-import OmneliaBrand from '@/components/OmneliaBrand';
+const TokenPanel = dynamic(() => import('@/components/TokenPanel'));
+import SupportMenu from '@/components/SupportMenu';
 import { useOi } from '@/lib/oi/client';
 import { useAssist } from '@/lib/oi/assist/client';
 import type { Highlight, Site } from '@/lib/oi/assist/tools';
@@ -61,26 +59,22 @@ import { searchObjects, TYPE_LABEL, objectsOf } from '@/lib/oi/objects';
 import { workspaceInsets } from '@/lib/oi/layout';
 import type { OiGlobe, OiHover } from '@/lib/oi/globe';
 import { look } from '@/lib/vision/store';
-function useDashboardColumns() {
-  const [wide, setWide] = useState(false);
-  useEffect(() => {
-    const query = window.matchMedia('(min-width:1200px) and (min-height:620px)');
-    const update = () => setWide(query.matches);
-    update();
-    query.addEventListener('change', update);
-    return () => query.removeEventListener('change', update);
-  }, []);
-  return wide;
-}
-
+import { addToWall, WALL_MAX } from '@/lib/camera-wall';
+import type { CameraCardProps } from '@/components/CameraViewer';
+import { useLidar, lidarStore, completeDraw as lidarCompleteDraw, cancelDraw as lidarCancelDraw, setCursor as lidarCursor, setTab as setLidarTab, setRelief as setLidarRelief, analyseArea, profileAlong, open3dWithRain, clearField as clearLidarField, clearProfile as clearLidarProfile, makeCutout as lidarMakeCutout, type DrawPurpose as LidarPurpose } from '@/lib/lidar/store';
+import { boxAround, boxProblem, cutoutPath, describeBox, openCutoutTab, type LngLatBox } from '@/lib/cutout';
+import { describeFlight, lidarFlightAt } from '@/lib/lidar/usgs';
+import type { TerrainBridge } from '@/lib/oi/assist/tools';
+import { isYouTubeUrl, youtubeEmbedUrl } from '@/lib/youtube';
+import { useLiveVideoId } from '@/lib/use-live-video';
 function useIsMobile() {
   const [isMobile, setIsMobile] = useState(false);
   useEffect(() => {
     const check = () => {
       const w = window.innerWidth;
       const h = window.innerHeight;
-      // Compact drawers keep the central map usable on tablets and short screens.
-      setIsMobile(w < 1200 || h < 620);
+      // Mobile if narrow, OR landscape phone (short height + moderate width)
+      setIsMobile(w < 768 || (h < 500 && w < 1024));
     };
     check();
     window.addEventListener('resize', check);
@@ -176,12 +170,19 @@ const newsTransform = (d: { news?: unknown[]; sources?: unknown[]; timestamp?: s
   alert_pins: (d.news ?? []).filter(n => (n as { place?: unknown } | null)?.place),
 });
 
+/* Mexico's SSN earthquakes go to the map only, under their own key: alerts,
+   panels and the AI keep reading the USGS feed in `earthquakes`. */
+const SSN_QUAKES_URL = '/api/earthquakes/mexico';
+const ssnTransform = (d: { earthquakes?: unknown }) => ({
+  ssn_quakes: Array.isArray(d.earthquakes) ? d.earthquakes : [],
+});
+
 /* One version label for the splash and the header, which used to disagree. */
 const APP_VERSION = 'V5.0';
 
 /* The splash reports what has actually happened. The last stage waits for
    the map's first finished frame instead of a fixed timer. */
-const SPLASH_STAGES = ['OPENING MAP WORKSPACE...', 'PREPARING DATA LAYERS...', 'RESTORING VIEW...', 'WORKSPACE READY'];
+const SPLASH_STAGES = ['ESTABLISHING SECURE CONNECTION...', 'INITIALIZING FEEDS...', 'CALIBRATING SENSORS...', 'SYSTEM READY'];
 const SPLASH_PROGRESS = ['25%', '50%', '78%', '100%'];
 
 /* The HUD enters as one sequence when the splash lifts. Each piece used to
@@ -211,15 +212,54 @@ export default function Dashboard() {
   const [mapReady, setMapReady] = useState(false);
 
   const revealed = !showSplash;
+  /* True once the splash has finished fading out, not merely started to. */
   const [splashGone, setSplashGone] = useState(false);
+  /* Where the viewer is, by IP. Asked for at once; the camera flies there
+     once the splash has gone. */
   const [homeLocation, setHomeLocation] = useState<{ lat: number; lng: number } | null>(null);
   const autoLocateCancelled = useRef(false);
-  const [activeCamera, setActiveCamera] = useState<any>(null);
-  const [cameraCatalogRetry, setCameraCatalogRetry] = useState(0);
-  const [overviewStartTab, setOverviewStartTab] = useState<'events'|'cameras'|'sources'>('events');
+
+  /* The cameras open on the camera wall, in the order opened: a click on the
+     map adds one, up to WALL_MAX. Kept in a ref as well, so that several
+     opened in one go (OI looking through a few at once) all count. */
+  const [cameraWall, setCameraWall] = useState<CameraCardProps['camera'][]>([]);
+  const cameraWallRef = useRef<CameraCardProps['camera'][]>([]);
+  const [wallNotice, setWallNotice] = useState<{ text: string; ts: number } | null>(null);
+  const [wallPulse, setWallPulse] = useState<{ id: string; ts: number } | null>(null);
+  /** Opens cameras on the wall; `makeRoom` (for OI) closes the longest-open others when it is full. */
+  const openCameras = useCallback((cams: CameraCardProps['camera'][], makeRoom = false) => {
+    const r = addToWall(cameraWallRef.current, cams.map(c => ({ ...c, id: String(c.id) })), makeRoom);
+    cameraWallRef.current = r.wall;
+    setCameraWall(r.wall);
+    if (r.refused.length) setWallNotice({ text: `${WALL_MAX} CAMERAS IS THE MOST AT ONCE: CLOSE ONE TO ADD ANOTHER`, ts: Date.now() });
+    if (r.open.length) setWallPulse({ id: r.open[r.open.length - 1].id, ts: Date.now() });
+  }, []);
+  const closeCamera = useCallback((id: string) => {
+    cameraWallRef.current = cameraWallRef.current.filter(c => c.id !== id);
+    setCameraWall(cameraWallRef.current);
+  }, []);
+  const closeAllCameras = useCallback(() => {
+    cameraWallRef.current = [];
+    setCameraWall([]);
+  }, []);
   const [spaceWeather, setSpaceWeather] = useState<any>(null);
   const [showLayers, setShowLayers] = useState(true);
   const [showMarkets, setShowMarkets] = useState(false);
+  /* The Markets panel is pinned just below the header rather than centred on
+     its rail button. Centred, a tall panel (a chart open, a long list) rose
+     past the top of the window and took its own header and buttons with it. */
+  const marketsAnchor = useRef<HTMLDivElement>(null);
+  const [marketsTop, setMarketsTop] = useState(0);
+  useLayoutEffect(() => {
+    if (!showMarkets) return;
+    const place = () => {
+      const anchor = marketsAnchor.current?.getBoundingClientRect();
+      if (anchor) setMarketsTop(Math.round(64 - anchor.top));
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [showMarkets]);
   const [showAlerts, setShowAlerts] = useState(false);
   const [showSpaceCam, setShowSpaceCam] = useState(false);
   const [showScmPanel, setShowScmPanel] = useState(true);
@@ -227,6 +267,31 @@ export default function Dashboard() {
   const [showDrawing, setShowDrawing] = useState(false);
   const [drawMode, setDrawMode] = useState<DrawMode | null>(null);
   const [drawProgress, setDrawProgress] = useState<DrawProgress | null>(null);
+  // The ArcGIS panel's terrain tools borrow the map's draw interaction.
+  const lidar = useLidar();
+  useEffect(() => {
+    let armed = lidarStore.get().drawing;
+    return lidarStore.subscribe(() => {
+      const want = lidarStore.get().drawing;
+      if (want === armed) return;
+      armed = want;
+      if (!want) return;
+      setDrawMode(want === 'field' ? 'polygon' : want === 'cutout' ? 'rectangle' : 'line');
+      setDrawProgress(null);
+    });
+  }, []);
+  /* Drawing tools can lift any box or shape out of the map into a cut-out: its
+     own tab, in 3D, with the cameras and network hosts inside it. */
+  const [cutoutArmed, setCutoutArmed] = useState(false);
+  const cutoutArmedRef = useRef(false);
+  const armCutout = useCallback((on: boolean) => { cutoutArmedRef.current = on; setCutoutArmed(on); }, []);
+  const [cutoutNote, setCutoutNote] = useState<{ text: string; path?: string; error?: boolean } | null>(null);
+  const cutOutBox = useCallback((box: LngLatBox) => {
+    const problem = boxProblem(box);
+    if (problem) { setCutoutNote({ text: problem, error: true }); return; }
+    const opened = openCutoutTab(box);
+    setCutoutNote({ text: opened ? `Opened the ${describeBox(box)} cut-out in a new tab.` : 'Your browser held the new tab back.', path: cutoutPath(box) });
+  }, []);
   const [drawCommand, setDrawCommand] = useState<{ action: 'undo' | 'finish' | 'cancel'; seq: number } | null>(null);
   const sendDraw = useCallback((action: 'undo' | 'finish' | 'cancel') => {
     setDrawCommand(c => ({ action, seq: (c?.seq ?? 0) + 1 }));
@@ -330,26 +395,25 @@ export default function Dashboard() {
   const layerLiveStatus = useMemo(() => (transitStatus ? { transit: transitStatus.text } : undefined), [transitStatus]);
   const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number; bounds?: { west: number; south: number; east: number; north: number } } | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [mobilePanel, setMobilePanelState] = useState<'layers'|'markets'|'intel'|'search'|'recon'|'remote'|'oi'|'overview'|'tools'|null>(null);
-  const [mobileMinimised, setMobileMinimised] = useState(false);
-  const [directionsMinimised, setDirectionsMinimised] = useState(false);
-  const setMobilePanel = useCallback((next: typeof mobilePanel) => {
-    setMobilePanelState(next);
-    setMobileMinimised(false);
-  }, []);
-  const mobilePanelTitle = mobilePanel === 'tools' ? 'More tools' : mobilePanel === 'overview' ? 'Intelligence overview' : mobilePanel === 'layers' ? 'Layers' : mobilePanel === 'markets' ? 'Markets' : mobilePanel === 'intel' ? 'Alerts' : mobilePanel === 'recon' ? 'Research tools' : mobilePanel === 'remote' ? 'Nearby devices' : mobilePanel === 'oi' ? 'AI assistant' : 'Search places';
+  const [mobilePanel, setMobilePanel] = useState<'layers'|'markets'|'intel'|'search'|'recon'|'remote'|'oi'|null>(null);
 
   // ── OSIRIS OI ── the run lives here, not in the panel, so the globe keeps
   // drawing it while the panel is closed. State goes to the map's OI layer
   // directly rather than through a prop, so the map does not re-render per event.
   const oi = useOi();
-  const [showOi, setShowOiState] = useState(false);
-  const [oiMinimised, setOiMinimised] = useState(false);
-  const setShowOi = useCallback((next: boolean | ((previous: boolean) => boolean)) => {
-    setOiMinimised(false);
-    setShowOiState(next);
-  }, []);
-  const [oiDraft, setOiDraft] = useState('');
+  const [showOi, setShowOi] = useState(false);
+  const oiAnchor = useRef<HTMLDivElement>(null);
+  const [oiTop, setOiTop] = useState(0);
+  useLayoutEffect(() => {
+    if (!showOi) return;
+    const place = () => {
+      const anchor = oiAnchor.current?.getBoundingClientRect();
+      if (anchor) setOiTop(Math.round(64 - anchor.top));
+    };
+    place();
+    window.addEventListener('resize', place);
+    return () => window.removeEventListener('resize', place);
+  }, [showOi]);
   /** What is selected on the globe or in the panel: a point's key, or "link:<id>" for an arc. */
   const [oiSelected, setOiSelected] = useState<string | null>(null);
   const [oiHover, setOiHover] = useState<OiHover | null>(null);
@@ -388,27 +452,20 @@ export default function Dashboard() {
     setOiSelected(key);
     if (!key) return;
     setOiMode('forecast');
-    if (window.matchMedia('(max-width:1199px), (max-height:619px)').matches) setMobilePanel('oi');
+    if (window.matchMedia('(max-width: 767px)').matches) setMobilePanel('oi');
     else setShowOi(true);
-  }, []);
-  // Keep the conversation mounted while revealing an assistant's map destination.
-  const revealAssistantMap = useCallback(() => {
-    setOiTheater(false);
-    setOiMinimised(true);
-    setMobileMinimised(true);
   }, []);
   // Going somewhere on purpose takes the camera off the director.
   const handleOiLocate = useCallback((lat: number, lng: number, zoom?: number) => {
     oiGlobe.current?.follow(false);
     setFlyToLocation({ lat, lng, zoom, ts: Date.now() });
-    revealAssistantMap();
-  }, [revealAssistantMap]);
+  }, []);
   const followOi = useCallback(() => oiGlobe.current?.follow(true), []);
   // Full screen: the workspace's columns sit either side, and the globe stays centred on the stage between.
   const oiTheaterOn = oiTheater;
   const oiHasRun = Boolean(oi.state);
   // On a phone the drawer covers the lower half: the globe, and anywhere OI flies to, centre in the space above it.
-  const oiDrawerOpen = mobilePanel === 'oi' && !mobileMinimised;
+  const oiDrawerOpen = mobilePanel === 'oi';
   useEffect(() => {
     if (!oiDrawerOpen) return;
     const drawer = Math.round(Math.min(window.innerHeight * 0.55, window.innerHeight - 100)) + 52;
@@ -433,7 +490,7 @@ export default function Dashboard() {
     if (!id) return;
     autoLocateCancelled.current = true;
     setOiMode('forecast');
-    if (window.matchMedia('(max-width:1199px), (max-height:619px)').matches) setMobilePanel('oi');
+    if (window.matchMedia('(max-width: 767px)').matches) setMobilePanel('oi');
     else setShowOi(true);
     void oi.watch(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -449,6 +506,7 @@ export default function Dashboard() {
   const [sweepData, setSweepData] = useState<any>(null);
   const [scanTargets, setScanTargets] = useState<any[]>([]);
   const [drawnPolygons, setDrawnPolygons] = useState<DrawnShape[]>([]);
+  const [demoMode, setDemoMode] = useState(false);
   const [osirisTheme, setOsirisTheme] = useState<'core'|'ghost'>('core');
 
   useEffect(() => {
@@ -463,21 +521,13 @@ export default function Dashboard() {
   }, []);
 
   const isMobile = useIsMobile();
-  const dashboardColumns = useDashboardColumns();
-  const viewCamera = useCallback((camera: PublicCamera) => {
-    setActiveCamera(camera);
-    setMobilePanel(null);
-    if (Number.isFinite(camera.lat) && Number.isFinite(camera.lng)) {
-      setFlyToLocation({ lat: camera.lat, lng: camera.lng, zoom: 12, ts: Date.now() });
-    }
-  }, []);
   const startTime = useRef(Date.now());
   const geocodeCache = useRef<Map<string, string>>(new Map());
   const geocodeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastGeocodedPos = useRef<{ lat: number; lng: number } | null>(null);
 
   // ── DEFAULT: Most layers OFF — fast initial load ──
-  const [activeLayers, setActiveLayers] = useState(() => applyDashboardView({
+  const [activeLayers, setActiveLayers] = useState({
     flights: false,
     private: false,
     jets: false,
@@ -486,6 +536,8 @@ export default function Dashboard() {
     /* Buses and other transit from operators' GPS feeds — see lib/transit.
        Off until asked for: it is city-scale, and reads feeds only for the view. */
     transit: false,
+    // On from the start: the orbiting fleet around the globe is the first
+    // thing the splash lifts onto.
     satellites: true,
     sat_comms: false,
     sat_military: false,
@@ -533,7 +585,7 @@ export default function Dashboard() {
     gdelt_events: false,
     cf_outages: false,
     cf_attacks: false,
-  }, 'Overview'));
+  });
   // ── OI ASSIST ── the conversation, and the page it works: the camera, the
   // layers, the panels, the live data, and what it marks on the map. It lives
   // here, so closing the panel keeps the conversation and its marks.
@@ -556,13 +608,14 @@ export default function Dashboard() {
   }, [mapCenter, mapView.zoom, mapProjection, mapStyle]);
   /** A panel the assistant asked for, opened the way its own button opens it. */
   const openFromAssist = useCallback((panel: string) => {
-    const phone = window.matchMedia('(max-width:1199px), (max-height:619px)').matches;
+    const phone = window.matchMedia('(max-width: 767px)').matches;
     const right = (show: () => void) => { setShowOi(false); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); show(); };
     if (panel === 'markets') { if (phone) setMobilePanel('markets'); else right(() => setShowMarkets(true)); }
     else if (panel === 'alerts') right(() => setShowAlerts(true));
     else if (panel === 'intel') { if (phone) setMobilePanel('recon'); else right(() => setShowIntel(true)); }
     else if (panel === 'layers') { if (phone) setMobilePanel('layers'); else setShowLayers(true); }
     else if (panel === 'directions') setShowDirections(true);
+    else if (panel === 'terrain') { setLidarTab('terrain'); setShowArcGIS(true); }
     else if (panel === 'forecast' || panel === 'workspace') {
       setOiMode('forecast');
       if (phone) setMobilePanel('oi'); else setShowOi(true);
@@ -573,11 +626,27 @@ export default function Dashboard() {
   const assistStage = useRef<Stage>(oiStage);
   useEffect(() => { assistTheater.current = oiTheater; }, [oiTheater]);
   useEffect(() => { assistStage.current = oiStage; }, [oiStage]);
+  // OI drives the ArcGIS panel's terrain tools through the same store the panel uses.
+  const terrainBridge = useMemo<TerrainBridge>(() => ({
+    relief: ({ mode, opacity, off }) => {
+      if (off) { setLidarRelief({ opacity: 0 }); return 'Lidar relief off'; }
+      const cur = lidarStore.get().relief;
+      setLidarRelief({ ...(mode ? { mode } : {}), opacity: opacity ?? (cur.opacity || 0.75) });
+      return `Lidar relief on: ${mode ?? cur.mode}, ${Math.round((opacity ?? (cur.opacity || 0.75)) * 100)}% (shows from about zoom 8)`;
+    },
+    profile: line => profileAlong(line),
+    field: (ring, analysis, ratio) => analyseArea(ring, analysis, ratio),
+    coverage: async (lat, lng) => { const f = await lidarFlightAt(lng, lat); return f ? `${describeFlight(f)}, project ${f.project}${f.gsdM ? `, ${f.gsdM} m DEM` : ''}` : null; },
+    rain3d: () => { if (lidarStore.get().field?.status !== 'ready') return false; open3dWithRain(); return true; },
+    cutout: (box, water) => { const c = lidarMakeCutout(box, true, water ?? null); return { path: c.path, label: c.label, opened: c.opened, error: c.error }; },
+    clear: () => { clearLidarField(); clearLidarProfile(); setLidarRelief({ opacity: 0 }); },
+  }), []);
   const assistSite = useMemo<Omit<Site, 'forecast'>>(() => ({
+    terrain: terrainBridge,
     data: () => dataRef.current,
     view: () => assistView.current,
     layers: () => assistLayers.current,
-    flyTo: handleOiLocate,
+    flyTo: (lat, lng, zoom) => { oiGlobe.current?.follow(false); setFlyToLocation({ lat, lng, zoom, ts: Date.now() }); },
     setLayers: (on, off) => setActiveLayers(prev => {
       const next = { ...prev } as Record<string, boolean>;
       for (const k of on) if (k in next) next[k] = true;
@@ -594,7 +663,7 @@ export default function Dashboard() {
       if (style) setMapStyle(style);
     },
     workspace: ({ open, view }) => {
-      if (window.matchMedia('(max-width:1199px), (max-height:619px)').matches) return { ok: false, error: 'The full-screen workspace is for larger screens' };
+      if (window.matchMedia('(max-width: 767px)').matches) return { ok: false, error: 'The full-screen workspace is for larger screens' };
       const run = assistOi.current.state;
       if (view && view !== 'globe' && !run) return { ok: false, error: `The ${view} needs a forecast: start one first` };
       if (open === false) { setOiTheater(false); return { ok: true, summary: 'Closed the workspace' }; }
@@ -617,13 +686,13 @@ export default function Dashboard() {
         return hit && Number.isFinite(hit.lat) && Number.isFinite(hit.lng) ? { name: hit.name, lat: hit.lat, lng: hit.lng, kind: hit.kind } : null;
       } catch { return null; }
     },
-    // OI looks through the same overlay the reader uses, so its boxes appear in the open viewer.
+    // OI looks through the same overlay the reader uses, so its boxes appear on the camera wall.
     camera: async (cam, watch) => {
-      setActiveCamera({ ...cam, type: 'cctv' });
+      openCameras([{ ...cam, type: 'cctv' }], true);
       const out = await look(cam, { watch, by: 'oi' });
       return { analysis: out.analysis, watch: out.watch };
     },
-  }), [openFromAssist, handleOiLocate]);
+  }), [openFromAssist, terrainBridge, openCameras]);
   const assist = useAssist({
     site: assistSite,
     startForecast: async (question, depth, auth) => {
@@ -659,10 +728,12 @@ export default function Dashboard() {
     onTerrainFocus: () => setTerrainFocus(value => value + 1),
   };
   const [capabilities, setCapabilities] = useState<Record<string, boolean>>({});
-  const [liveFeedMinimised, setLiveFeedMinimised] = useState(false);
   const [liveFeedUrl, setLiveFeedUrl] = useState<string | null>(null);
   const [liveFeedName, setLiveFeedName] = useState('');
   const [liveFeedEmbedAllowed, setLiveFeedEmbedAllowed] = useState(true);
+  // A channel's live_stream player is swapped for its current stream, which some channels only play that way.
+  const liveFeedVideo = useLiveVideoId(liveFeedUrl);
+  const liveFeedSrc = liveFeedVideo ? youtubeEmbedUrl(liveFeedVideo) : liveFeedVideo === undefined ? null : liveFeedUrl;
 
   /* Splash: it lifts once the map has drawn its first frame. It never lifts
      before the intro has played (about 2.2 s), and never later than 7 s, so a
@@ -687,7 +758,10 @@ export default function Dashboard() {
     return () => clearTimeout(t);
   }, [splashStage]);
 
-  /* Fly from the globe down to the viewer's city once the splash has gone. */
+  /* Fly from the globe down to the viewer's city once the splash has gone.
+     Starting as it began to fade meant a busy first load (the satellite
+     catalogue is ~19k objects) could hold the fade until the camera was
+     nearly at street level, and the globe was never seen. */
   useEffect(() => {
     if (!splashGone || !homeLocation || autoLocateCancelled.current) return;
     setFlyToLocation({ ...homeLocation, zoom: 8, duration: 3500, ts: Date.now() });
@@ -720,10 +794,17 @@ export default function Dashboard() {
       .then(p => { if (p) setCapabilities(c => ({ ...c, cloudflare: !!p.configured })); })
       .catch(() => { /* leave the layer hidden */ });
 
+    // Once the user interacts, a late IP-location response must not steal the
+    // camera back. The request is also cancelled when this page unmounts.
     const geoController = new AbortController();
     const cancelAutoLocate = () => { autoLocateCancelled.current = true; };
     window.addEventListener('pointerdown', cancelAutoLocate, { once: true });
     window.addEventListener('keydown', cancelAutoLocate, { once: true });
+    /* Asked for at once rather than after a fixed 3 s wait, so the answer is
+       in hand when the splash lifts; the effect above does the flying. When
+       the visitor's city can't be found (no public address, every provider
+       failed, or no answer within 6 s) the fly-in still happens, to a random
+       well-covered city, rather than stopping on the globe. */
     let located = false;
     const landSomewhere = () => {
       if (located || geoController.signal.aborted) return;
@@ -754,7 +835,7 @@ export default function Dashboard() {
     };
   }, []);
 
-  // URL state: persist active layers. The camera moves only when requested.
+  // URL state: persist active layers only (lat/lon comes from IP geolocation on each load)
   const urlTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -819,7 +900,7 @@ export default function Dashboard() {
       if (e.key === 'o' && !e.ctrlKey && !e.metaKey && !e.altKey) {
         setOiMode('assist');
         setOiAutoFocus(true);
-        if (window.matchMedia('(max-width:1199px), (max-height:619px)').matches) setMobilePanel('oi');
+        if (window.matchMedia('(max-width: 767px)').matches) setMobilePanel('oi');
         else { setShowOi(true); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); }
       }
       if (e.key === 'l') setShowLayers(p => !p);
@@ -846,6 +927,7 @@ export default function Dashboard() {
   // Mouse coords + reverse geocode (Zero-Render)
   const handleMouseCoords = useCallback((coords: { lat: number; lng: number }) => {
     mouseCoordsRef.current = coords;
+    lidarCursor(coords.lng, coords.lat);
     if (coordsDisplayRef.current) {
       coordsDisplayRef.current.innerText = `${coords.lat.toFixed(4)}, ${coords.lng.toFixed(4)}`;
     }
@@ -857,19 +939,14 @@ export default function Dashboard() {
       }
       const gk = `${coords.lat.toFixed(1)},${coords.lng.toFixed(1)}`; // coarser grid = more cache hits
       if (geocodeCache.current.has(gk)) { setLocationLabel(geocodeCache.current.get(gk)!); lastGeocodedPos.current = coords; return; }
+      /* Named from the built-in place list, in the browser: nothing is asked
+         of any outside service (see lib/geosearch.ts). Open sea has no name. */
       try {
-        /* Our own route, not Nominatim directly: it rounds the coordinate,
-           caches the answer for everyone, and holds the app's request budget
-           for the service — see lib/nominatim.ts. */
-        const res = await fetch(`/api/geo/reverse?lat=${coords.lat}&lng=${coords.lng}`);
-        if (res.ok) {
-          const d = await res.json();
-          const label = d.label || 'Unknown';
-          if (geocodeCache.current.size > 500) { const it = geocodeCache.current.keys(); for (let i=0;i<100;i++) { const k = it.next().value; if(k) geocodeCache.current.delete(k); }}
-          geocodeCache.current.set(gk, label);
-          setLocationLabel(label);
-          lastGeocodedPos.current = coords;
-        }
+        const label = (await placeAt(coords.lat, coords.lng))?.label ?? '';
+        if (geocodeCache.current.size > 500) { const it = geocodeCache.current.keys(); for (let i=0;i<100;i++) { const k = it.next().value; if(k) geocodeCache.current.delete(k); }}
+        geocodeCache.current.set(gk, label);
+        setLocationLabel(label);
+        lastGeocodedPos.current = coords;
       } catch (e) { console.warn('[OSIRIS] Suppressed error:', e instanceof Error ? e.message : e); }
     }, 3000); // 3s debounce (was 1.5s)
   }, []);
@@ -884,13 +961,13 @@ export default function Dashboard() {
   }, []);
   // Entity click handler (hoisted from JSX to comply with Rules of Hooks - Fixes #113)
   const handleEntityClick = useCallback((entity: any) => {
-    if (entity?.type === 'cctv') setActiveCamera(entity);
+    if (entity?.type === 'cctv') openCameras([entity]);
     if (entity?.type === 'live_news' && entity.url) {
       setLiveFeedUrl(entity.url);
       setLiveFeedName(entity.name);
       setLiveFeedEmbedAllowed(entity.embed_allowed !== false);
     }
-  }, []);
+  }, [openCameras]);
 
   // ── Drawing / AOI ──
   // OsirisMap already owns the draw interaction and the polygon rendering;
@@ -945,7 +1022,18 @@ export default function Dashboard() {
   }, []);
 
   const handleDrawComplete = useCallback((result: DrawResult) => {
+    if (lidarStore.get().drawing) {
+      lidarCompleteDraw(result);
+      setDrawMode(null);
+      setDrawProgress(null);
+      return;
+    }
     setDrawnPolygons(prev => [toShape(result, prev, prev.length), ...prev]);
+    if (cutoutArmedRef.current) {
+      cutoutArmedRef.current = false;
+      setCutoutArmed(false);
+      cutOutBox(boxAround(result.coords as [number, number][]));
+    }
     // One shape per arming: staying armed after a finish is how you end up
     // with an accidental second AOI from the click that dismisses the first.
     setDrawMode(null);
@@ -995,7 +1083,7 @@ export default function Dashboard() {
   useEffect(() => {
     // Priority 1: Core feeds (always needed for panels)
     const eqUrl = 'https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/2.5_day.geojson';
-    const eqTransform = (data: any) => ({ earthquakes: (data.features || []).map((f: any) => ({ id: f.id, lat: f.geometry?.coordinates?.[1] || 0, lng: f.geometry?.coordinates?.[0] || 0, depth: f.geometry?.coordinates?.[2] || 0, magnitude: f.properties?.mag, place: f.properties?.place, time: f.properties?.time, url: f.properties?.url, tsunami: f.properties?.tsunami, type: f.properties?.type, felt: f.properties?.felt, alert: f.properties?.alert })) });
+    const eqTransform = (data: any) => ({ earthquakes: (data.features || []).map((f: any) => ({ id: f.id, lat: f.geometry?.coordinates?.[1] || 0, lng: f.geometry?.coordinates?.[0] || 0, depth: f.geometry?.coordinates?.[2] || 0, magnitude: f.properties?.mag, place: f.properties?.place, time: f.properties?.time, url: f.properties?.url, tsunami: f.properties?.tsunami, type: f.properties?.type, felt: f.properties?.felt, alert: f.properties?.alert, detail: f.properties?.detail, mmi: f.properties?.mmi, cdi: f.properties?.cdi, magType: f.properties?.magType, status: f.properties?.status })) });
     fetchEndpoint(eqUrl, eqTransform);
     fetchEndpoint('/api/news', newsTransform);
     /* Official warnings — NOAA/NWS, GDACS, NASA EONET. A core feed rather than
@@ -1052,7 +1140,7 @@ export default function Dashboard() {
       setDataVersion(value => value + 1);
       setBackendStatus('connected');
     }, () => console.warn('[OSIRIS] Camera catalogue load failed; bounded retry scheduled'));
-  }, [activeLayers.cctv, cameraCatalogRetry]);
+  }, [activeLayers.cctv]);
 
   useEffect(() => {
 
@@ -1066,12 +1154,20 @@ export default function Dashboard() {
     // Satellites (any satellite sub-layer triggers fetch)
     const anySatLayer = activeLayers.satellites || activeLayers.sat_comms || activeLayers.sat_military || activeLayers.sat_navigation || activeLayers.sat_earth || activeLayers.sat_science;
     if (anySatLayer && !layerFetchedRef.current.has('satellites')) {
-      // Keep the moment the positions were propagated for. The catalogue is
-      // fetched once and never re-polled, so by the time an orbit is requested
-      // these markers can be a long way out of date — the orbit route needs the
-      // marker's epoch to draw a track that still passes through it.
-      fetchEndpoint('/api/satellites', d => ({ ...d, satellites_at: d.timestamp }));
+      /* Up to three attempts, each with a time limit, like the camera
+         catalogue. One answer that stalled or arrived cut off used to leave the
+         layer empty until a reload. If none lands, release the mark so turning
+         the layer on again tries afresh. */
       layerFetchedRef.current.add('satellites');
+      const loadSatellites = (attempt: number) => {
+        fetchEndpoint('/api/satellites', undefined, { signal: AbortSignal.timeout(60_000) })
+          .then(ok => {
+            if (ok) return;
+            if (attempt < 3) setTimeout(() => loadSatellites(attempt + 1), attempt * 15_000);
+            else layerFetchedRef.current.delete('satellites');
+          });
+      };
+      loadSatellites(1);
     }
     // Fires
     if (activeLayers.fires && !layerFetchedRef.current.has('fires')) {
@@ -1163,6 +1259,9 @@ export default function Dashboard() {
       }));
     }
 
+    if (activeLayers.earthquakes) {
+      loadLayerOnce('ssn_quakes', SSN_QUAKES_URL, ssnTransform);
+    }
 
   }, [activeLayers]);
 
@@ -1174,6 +1273,9 @@ export default function Dashboard() {
       intervals.push(setInterval(() => fetchEndpoint('/api/flights'), 300000)); // 5 min (was 2 min)
     }
 
+    if (activeLayers.earthquakes) {
+      intervals.push(setInterval(() => fetchEndpoint(SSN_QUAKES_URL, ssnTransform, undefined, { skipWhenHidden: true }), 900000)); // 15m, as the USGS feed
+    }
     if (activeLayers.balloons) {
       intervals.push(setInterval(() => fetchEndpoint('/api/balloons', d => ({ balloons: d.balloons })), 300000)); // 5m
     }
@@ -1211,7 +1313,7 @@ export default function Dashboard() {
   }, [activeLayers, fetchEndpoint]);
 
   /* ── LIVE MALWARE — pushed over SSE while the layer is on ──
-     Detections arrive when URLhaus reports them rather than on a timer, so
+     Detections arrive when the C2 feeds list them rather than on a timer, so
      there is no poll interval to tune and no request that re-downloads the
      same rows to discover nothing changed. The connection also carries the
      progressive geolocation fill, which is why a cold server paints the map in
@@ -1241,8 +1343,8 @@ export default function Dashboard() {
           for (const d of event.detections) byIp.set(d.ip, d);
           commit();
         } else if (event.type === 'detections') {
-          // Only a first sighting is an arrival. An existing host that served
-          // another payload arrives with fresh:false and keeps whatever beacon
+          // Only a first sighting is an arrival. An existing host that was
+          // listed again arrives with fresh:false and keeps whatever beacon
           // state it already had, so it does not re-flag itself as new.
           const beacon = filled && event.fresh;
           for (const d of event.detections) {
@@ -1397,25 +1499,73 @@ export default function Dashboard() {
 
 
 
-            {/* ── ARDI logo ── */}
-            <motion.div
-              initial={{ opacity: 0, scale: 0.7, filter: 'blur(12px)' }}
-              animate={{ opacity: 1, scale: 1, filter: 'blur(0px)' }}
-              transition={{ duration: 0.9, ease: [0.34, 1.56, 0.64, 1] }}
-              className="ardi-launch-mark relative mb-6 flex items-center justify-center z-[2]"
-            >
-              <div className="absolute inset-[-12%] rounded-full" style={{ background: 'radial-gradient(circle, rgba(0,229,255,0.18) 0%, transparent 68%)' }} />
-              <motion.img
-                src="/brand/ardi-sec-glass.webp"
-                alt="ARDI — Botazez by Omnelia SI"
-                className="relative w-full h-full object-contain"
-                style={{ filter: 'drop-shadow(0 0 26px rgba(0,229,255,0.28))' }}
-                animate={{ scale: [1, 1.035, 1] }}
-                transition={{ duration: 4.5, repeat: Infinity, ease: 'easeInOut' }}
-              />
-            </motion.div>
+            {/* ── Geometric tactical logo ── */}
+            <div className="relative w-40 h-40 mb-8 flex items-center justify-center z-[2]">
+              {/* Outer ring — slow clockwise */}
+              <motion.div
+                initial={{ opacity: 0, scale: 0.6, rotate: 0 }}
+                animate={{ opacity: 1, scale: 1, rotate: 360 }}
+                transition={{ opacity: { duration: 0.6 }, scale: { duration: 0.8, ease: 'easeOut' }, rotate: { duration: 20, repeat: Infinity, ease: 'linear' } }}
+                className="absolute inset-0 rounded-full"
+                style={{ border: '1px solid rgba(212,175,55,0.2)' }}
+              >
+                <div className="absolute top-0 left-1/2 -translate-x-1/2 -translate-y-1/2 w-2 h-2 rounded-full" style={{ background: 'var(--gold-primary)', boxShadow: '0 0 12px var(--gold-primary), 0 0 24px rgba(212,175,55,0.3)' }} />
+                <div className="absolute bottom-0 left-1/2 -translate-x-1/2 translate-y-1/2 w-1 h-1 rounded-full" style={{ background: 'rgba(212,175,55,0.5)', boxShadow: '0 0 6px rgba(212,175,55,0.3)' }} />
+              </motion.div>
 
-            {/* ── BOTAZEZ title — letter-by-letter stagger ── */}
+              {/* Middle ring — faster counter-clockwise */}
+              <motion.div
+                initial={{ opacity: 0, scale: 0.4, rotate: 0 }}
+                animate={{ opacity: 1, scale: 1, rotate: -360 }}
+                transition={{ opacity: { duration: 0.6, delay: 0.15 }, scale: { duration: 0.8, delay: 0.15, ease: 'easeOut' }, rotate: { duration: 12, repeat: Infinity, ease: 'linear' } }}
+                className="absolute rounded-full"
+                style={{ inset: '18px', border: '1px solid rgba(0,229,255,0.15)' }}
+              >
+                <div className="absolute top-1/2 right-0 translate-x-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full" style={{ background: 'var(--cyan-primary)', boxShadow: '0 0 10px var(--cyan-primary), 0 0 20px rgba(0,229,255,0.2)' }} />
+                <div className="absolute bottom-0 left-1/4 translate-y-1/2 w-1 h-1 rounded-full" style={{ background: 'rgba(0,229,255,0.4)' }} />
+              </motion.div>
+
+              {/* Inner ring — fastest clockwise */}
+              <motion.div
+                initial={{ opacity: 0, scale: 0.2, rotate: 0 }}
+                animate={{ opacity: 1, scale: 1, rotate: 360 }}
+                transition={{ opacity: { duration: 0.6, delay: 0.3 }, scale: { duration: 0.8, delay: 0.3, ease: 'easeOut' }, rotate: { duration: 7, repeat: Infinity, ease: 'linear' } }}
+                className="absolute rounded-full"
+                style={{ inset: '40px', border: '1px solid rgba(212,175,55,0.25)' }}
+              >
+                <div className="absolute top-0 left-1/4 -translate-y-1/2 w-1.5 h-1.5 rounded-full" style={{ background: 'var(--gold-primary)', boxShadow: '0 0 8px var(--gold-primary)' }} />
+              </motion.div>
+
+              {/* Core circle + crosshair */}
+              <motion.div
+                initial={{ opacity: 0, scale: 0 }}
+                animate={{ opacity: 1, scale: 1 }}
+                transition={{ delay: 0.4, duration: 0.6, ease: [0.34, 1.56, 0.64, 1] }}
+                className="relative w-12 h-12 rounded-full flex items-center justify-center"
+                style={{ border: '2px solid var(--gold-primary)', boxShadow: '0 0 20px rgba(212,175,55,0.15), inset 0 0 20px rgba(212,175,55,0.05)' }}
+              >
+                <motion.div
+                  animate={{ opacity: [0.3, 0.8, 0.3] }}
+                  transition={{ duration: 2, repeat: Infinity, ease: 'easeInOut' }}
+                  className="w-5 h-5 rounded-full"
+                  style={{ background: 'radial-gradient(circle, rgba(212,175,55,0.4) 0%, rgba(212,175,55,0.05) 70%)' }}
+                />
+                {/* Crosshair lines */}
+                <div className="absolute w-[1px] h-full" style={{ background: 'linear-gradient(to bottom, transparent, rgba(212,175,55,0.3), transparent)' }} />
+                <div className="absolute w-full h-[1px]" style={{ background: 'linear-gradient(to right, transparent, rgba(212,175,55,0.3), transparent)' }} />
+              </motion.div>
+
+              {/* Faint pulsing radar sweep */}
+              <motion.div
+                initial={{ opacity: 0 }}
+                animate={{ opacity: [0, 0.15, 0], rotate: [0, 360] }}
+                transition={{ opacity: { duration: 3, repeat: Infinity }, rotate: { duration: 3, repeat: Infinity, ease: 'linear' }, delay: 0.6 }}
+                className="absolute inset-[10px] rounded-full"
+                style={{ background: 'conic-gradient(from 0deg, transparent 0deg, rgba(212,175,55,0.15) 40deg, transparent 80deg)' }}
+              />
+            </div>
+
+            {/* ── OSIRIS title — letter-by-letter stagger ── */}
             <div className="flex items-center gap-[2px] mb-3 z-[2]">
               {'BOTAZEZ'.split('').map((letter, i) => (
                 <motion.span
@@ -1511,247 +1661,6 @@ export default function Dashboard() {
 
 
 
-      {dashboardColumns && <header className="dashboard-masthead omnelia-glass">
-        <div className="dashboard-identity"><img className="ardi-desktop-mark" src="/brand/ardi-sec-glass.webp" alt="ARDI — Botazez intelligence assistant"/><div className="dashboard-brand-name"><h1>BOTAZEZ</h1><OmneliaBrand /></div></div>
-        <span className="dashboard-workspace-label">Intelligence workspace</span>
-        <nav aria-label="Workspace navigation"><button onClick={() => { setFlyToLocation({ lat: 20, lng: 0, zoom: 0.8, ts: Date.now() }); }}>World map</button><button aria-pressed={overviewStartTab === 'cameras'} onClick={() => setOverviewStartTab('cameras')}>Cameras</button><button aria-pressed={overviewStartTab === 'events'} onClick={() => setOverviewStartTab('events')}>Intelligence</button><a href="/docs">Guide</a><ArdiPanel /></nav>
-      </header>}
-      <div className="dashboard-layout">
-        {dashboardColumns && <aside className="dashboard-explore omnelia-glass" aria-label="Search and data layers">
-          <div className="dashboard-column-heading">Explore the world</div>
-          <SearchBar embedded compact center={mapCenter} onDirections={openDirectionsTo} onLocate={(lat, lng, zoom) => setFlyToLocation({ lat, lng, zoom, ts: Date.now() })} />
-          <fieldset className="dashboard-view-presets"><legend>Start with a view</legend><div>{(Object.keys(DASHBOARD_VIEWS) as (keyof typeof DASHBOARD_VIEWS)[]).map(view => <button key={view} onClick={() => { setActiveLayers(previous => applyDashboardView(previous, view)); if (view === 'Overview') setFlyToLocation({ lat: 20, lng: 0, zoom: 0.8, ts: Date.now() }); }}>{view}</button>)}</div></fieldset>
-          <section className="dashboard-tools" aria-label="Map tools"><h2>Map tools</h2><p className="dashboard-note">Choose a tool to work with the map.</p>
-      {!isMobile && <motion.div data-hud initial={{ opacity: 0, x: 12 }} animate={revealed ? { opacity: 1, x: 0 } : { opacity: 0, x: 12 }} transition={hudIn(0.3)} className="dashboard-toolbox">
-        <div className="relative group">
-          <button onClick={() => { setShowIntel(!showIntel); setShowOi(false); setShowMarkets(false); setShowAlerts(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-all focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 border duration-200 ${showIntel ? 'bg-[var(--gold-primary)]/20 border-[var(--gold-primary)]/70 shadow-[0_0_18px_rgba(var(--gold-rgb),0.35)]' : 'bg-[var(--gold-primary)]/[0.07] border-[var(--gold-primary)]/35 hover:bg-[var(--gold-primary)]/15 hover:border-[var(--gold-primary)]/60 hover:shadow-[0_0_14px_rgba(var(--gold-rgb),0.25)]'}`} title="OSINT Recon — IP lookup, network sweep, geolocation" aria-label="Research tools" aria-expanded={showIntel}>
-            <Radar className={`w-4 h-4 ${showIntel ? 'text-[var(--gold-light)]' : 'text-[var(--gold-primary)]'}`} />
-            {showIntel && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
-              />
-            )}
-          <span className="dashboard-tool-label">Research tools</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">RECON</span>
-          <AnimatePresence>
-            {showIntel && (
-              <MapToolPanel width={320} title="Research tools" onClose={() => setShowIntel(false)}>
-                <OsintPanel onSweepVisualize={setSweepData} onScanGeolocate={(target, data) => {
-                  setScanTargets(prev => {
-                    const existing = prev.filter(t => t.id !== target);
-                    return [{ id: target, timestamp: Date.now(), ...data }, ...existing].slice(0, 10);
-                  });
-                  setFlyToLocation({ lat: data.lat, lng: data.lng, ts: Date.now() });
-                }} />
-              </MapToolPanel>
-            )}
-          </AnimatePresence>
-        </div>
-
-        <div className="relative group">
-          <button onClick={() => { setShowIntel(false); setShowOi(false); setShowAlerts(false); setShowMarkets(false); setShowSpaceCam(v => !v); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showSpaceCam ? 'bg-[#00E5FF]/20' : 'hover:bg-white/10'}`} title="Live from Space — 24/7 video downlink from the ISS" aria-label="Space video" aria-expanded={showSpaceCam}>
-            <Radio className={`w-4 h-4 ${showSpaceCam ? 'text-[#00E5FF]' : 'text-white/60'}`} />
-            {showSpaceCam && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[#00E5FF]"
-              />
-            )}
-          <span className="dashboard-tool-label">Space video</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">SPACE</span>
-          <AnimatePresence>
-            {showSpaceCam && (
-              <MapToolPanel width={320} title="Space video" onClose={() => setShowSpaceCam(false)}>
-                <SpaceCam />
-              </MapToolPanel>
-            )}
-          </AnimatePresence>
-        </div>
-
-        <div className="relative group">
-          <button onClick={() => { setShowMarkets(!showMarkets); setShowOi(false); setShowIntel(false); setShowAlerts(false); setShowSpaceCam(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showMarkets ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="Markets — crypto prices, space weather, global indices" aria-label="Markets" aria-expanded={showMarkets}>
-            <BarChart3 className={`w-4 h-4 ${showMarkets ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
-            {showMarkets && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
-              />
-            )}
-          <span className="dashboard-tool-label">Markets</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">MARKETS</span>
-          <AnimatePresence>
-            {showMarkets && (
-              <MapToolPanel width={380} title="Markets" onClose={() => setShowMarkets(false)}>
-                <MarketsPanel data={data} spaceWeather={spaceWeather} />
-              </MapToolPanel>
-            )}
-          </AnimatePresence>
-        </div>
-
-        <div className="relative group">
-          <button onClick={() => { setShowAlerts(!showAlerts); setShowOi(false); setShowIntel(false); setShowMarkets(false); setShowDrawing(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showAlerts ? 'bg-[#FF3D3D]/20' : 'hover:bg-white/10'}`} title="Live Alerts — earthquakes, conflicts, breaking news" aria-label="Alerts" aria-expanded={showAlerts}>
-            <AlertTriangle className={`w-4 h-4 ${showAlerts ? 'text-[#FF3D3D]' : 'text-white/60'}`} />
-            {showAlerts && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[#FF3D3D]"
-              />
-            )}
-          <span className="dashboard-tool-label">Alerts</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">ALERTS</span>
-          <AnimatePresence>
-            {showAlerts && (
-              <MapToolPanel width={320} title="Alerts" onClose={() => setShowAlerts(false)}>
-                <LiveAlerts data={data} onLocate={(lat, lng, options) => setFlyToLocation({ lat, lng, zoom: options?.zoom, alertId: options?.alertId, ts: Date.now() })} pinsOn={activeLayers.alert_pins} onTogglePins={on => setActiveLayers(prev => ({ ...prev, alert_pins: on }))} onPinnedChange={setPinnedAlertIds} onWatchFeed={(url, name) => { setLiveFeedMinimised(false); setLiveFeedUrl(url); setLiveFeedName(name); }} onRefresh={() => fetchEndpoint('/api/news', newsTransform)} />
-              </MapToolPanel>
-            )}
-          </AnimatePresence>
-        </div>
-
-        <div className="relative group">
-          <button onClick={() => { setShowDrawing(!showDrawing); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showDrawing ? 'bg-[#00E5FF]/20' : 'hover:bg-white/10'}`} title="Draw — measure areas of interest on the map" aria-label="Draw an area" aria-expanded={showDrawing}>
-            <PenLine className={`w-4 h-4 ${showDrawing ? 'text-[#00E5FF]' : 'text-white/60'}`} />
-            {showDrawing && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[#00E5FF]"
-              />
-            )}
-          <span className="dashboard-tool-label">Draw an area</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">DRAW</span>
-        </div>
-
-        {/* A named group: the OI panel opens inside this wrapper, and an unnamed group would light every hover style in the panel at once. */}
-        <div className="relative group/oi">
-          {/* OI, the strip's main tool: bigger than the rest, in the middle of it, in its own colours. */}
-          <button onClick={() => { setShowOi(!showOi); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); }}
-            className={`relative w-11 h-11 rounded-full flex flex-col items-center justify-center gap-[3px] border transition-all duration-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showOi ? 'bg-[var(--gold-primary)]/20 border-[var(--gold-primary)]/70 shadow-[0_0_18px_rgba(var(--gold-rgb),0.35)]' : 'bg-[var(--gold-primary)]/[0.07] border-[var(--gold-primary)]/35 hover:bg-[var(--gold-primary)]/15 hover:border-[var(--gold-primary)]/60 hover:shadow-[0_0_14px_rgba(var(--gold-rgb),0.25)]'}`}
-            title="OI — talk to it and it works the map for you, or run a forecast, on your own AI key (O)" aria-label="AI assistant" aria-expanded={showOi}>
-            <OiMark size={18} live={oi.state?.status === 'running' || assist.busy} />
-
-            {showOi && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-5 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
-              />
-            )}
-            {oi.state?.status === 'running' && <span aria-hidden="true" className="absolute top-0 right-0 w-2 h-2 rounded-full bg-[var(--gold-light)] border border-black/60 animate-pulse" />}
-          <span className="dashboard-tool-label">AI assistant</span></button>
-          {!showOi && <span className="absolute right-14 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover/oi:opacity-100 group-focus-within/oi:opacity-100 transition-opacity pointer-events-none">OI · ASSIST &amp; FORECAST</span>}
-          <AnimatePresence>
-            {showOi && (
-              <MapToolPanel width={412} title="AI assistant" minimised={oiMinimised} onMinimisedChange={setOiMinimised} onClose={() => setShowOi(false)}>
-                <OiPanel draft={oiDraft} onDraftChange={setOiDraft} oi={oi} selected={oiSelected} onSelect={setOiSelected} onClose={() => { setShowOi(false); setOiTheater(false); setOiAutoFocus(false); }}
-                  focus={oiFocus} onFocus={toggleOiFocus} onLocate={handleOiLocate}
-                  theater={oiTheater} onTheater={setOiTheater} following={oiFollowing} onFollow={followOi}
-                  assist={assist} mode={oiMode} onMode={setOiMode} speakOn={oiVoice} onSpeak={setOiVoicePersist} autoFocus={oiAutoFocus}
-                  stage={oiStage} onStage={setOiStage} />
-              </MapToolPanel>
-            )}
-          </AnimatePresence>
-        </div>
-
-        <div className="relative group">
-          <button onClick={() => { setShowDirections(!showDirections); setRouteTarget(null); if (showDirections) { setActiveRoute(null); } setShowDesktopSearch(false); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); setShowDrawing(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showDirections ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="Directions — turn-by-turn routing" aria-label="Directions" aria-expanded={showDirections}>
-            <Route className={`w-4 h-4 ${showDirections ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
-            {showDirections && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
-              />
-            )}
-          <span className="dashboard-tool-label">Directions</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">ROUTE</span>
-        </div>
-
-        <div className="relative group">
-          <button data-search-toggle onClick={() => { setShowDesktopSearch(!showDesktopSearch); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); setShowDrawing(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showDesktopSearch ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="Search — find locations, cities, coordinates" aria-label="Search places" aria-expanded={showDesktopSearch}>
-            <Search className={`w-4 h-4 ${showDesktopSearch ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
-            {showDesktopSearch && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
-              />
-            )}
-          <span className="dashboard-tool-label">Search places</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">SEARCH</span>
-        </div>
-
-        {/* Separator */}
-        <div className="w-4 h-px bg-white/10 mx-auto" />
-
-        {/* ── ARCGIS INTEL ── */}
-        <div className="relative group">
-          <button onClick={() => { setShowArcGIS(!showArcGIS); setShowRemote(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showArcGIS ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="ArcGIS — search & import geospatial intel layers" aria-label="Map data" aria-expanded={showArcGIS}>
-            <Database className={`w-4 h-4 ${showArcGIS ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
-            {showArcGIS && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
-              />
-            )}
-            {arcgisLayers.length > 0 && <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] flex items-center justify-center rounded-full bg-[var(--gold-primary)] text-black text-[9px] font-mono font-bold leading-none px-0.5">{arcgisLayers.length}</span>}
-          <span className="dashboard-tool-label">Map data</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">ARCGIS</span>
-          <AnimatePresence>
-            {showArcGIS && (
-              <MapToolPanel width={340} title="Map data" onClose={() => setShowArcGIS(false)}>
-                <div className="glass-panel p-3 max-h-[70vh] overflow-y-auto styled-scrollbar">
-                  <ArcGISPanel
-                    onImportLayer={(layer) => setArcgisLayers(prev => [...prev.filter(l => l.id !== layer.id), { ...layer, color: layer.color || '#D4AF37', visible: true, opacity: layer.opacity ?? 0.8 }])}
-                    onRemoveLayer={(id) => setArcgisLayers(prev => prev.filter(l => l.id !== id))}
-                    onUpdateLayer={(id, updates) => setArcgisLayers(prev => prev.map(l => l.id === id ? { ...l, ...updates } : l))}
-                    importedLayers={arcgisLayers}
-                    mapBounds={mapCenter?.bounds || null}
-                  />
-                </div>
-              </MapToolPanel>
-            )}
-          </AnimatePresence>
-        </div>
-
-
-        {/* Separator */}
-        <div className="w-4 h-px bg-white/10 mx-auto" />
-
-        {/* ── WORLD REMOTE ── */}
-        <div className="relative group">
-          <button onClick={() => { setShowRemote(!showRemote); setShowArcGIS(false); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); setShowDrawing(false); setShowDesktopSearch(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showRemote ? 'bg-[var(--cyan-primary)]/20' : 'hover:bg-white/10'}`} title="World Remote — control nearby Bluetooth devices (TVs, speakers, AC)" aria-label="Nearby devices" aria-expanded={showRemote}>
-            <Bluetooth className={`w-4 h-4 ${showRemote ? 'text-[var(--cyan-primary)]' : 'text-white/60'}`} />
-            {showRemote && (
-              <span
-                aria-hidden="true"
-                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--cyan-primary)]"
-              />
-            )}
-          <span className="dashboard-tool-label">Nearby devices</span></button>
-          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">REMOTE</span>
-          <AnimatePresence>
-            {showRemote && (
-              <MapToolPanel width={320} title="Nearby devices" onClose={() => setShowRemote(false)}>
-                <WorldRemote onClose={() => setShowRemote(false)} onPlaceOnMap={(devs) => {
-                  setScanTargets(prev => {
-                    const ids = new Set(prev.map((t: any) => t.id));
-                    const next = [...prev];
-                    devs.forEach(d => { if (!ids.has(d.id)) next.unshift({ id: d.id, name: d.name, lat: d.lat, lng: d.lng, type: d.type, color: d.color, timestamp: Date.now(), source: 'BLE' }); });
-                    return next.slice(0, 20);
-                  });
-                  if (devs.length > 0) setFlyToLocation({ lat: devs[0].lat, lng: devs[0].lng, ts: Date.now() });
-                }} />
-              </MapToolPanel>
-            )}
-          </AnimatePresence>
-        </div>
-
-
-      </motion.div>}
-          </section>
-          <h2>Data layers</h2>
-          <p className="dashboard-note">Choose the evidence you want on the map.</p>
-          <LayerPanel {...terrainPanelProps} data={data} activeLayers={activeLayers} setActiveLayers={setActiveLayers} isMobile={true} theme={osirisTheme} setTheme={setOsirisTheme} capabilities={capabilities} liveStatus={layerLiveStatus} />
-        </aside>}
-        <div id="botazez-map-workspace" className="dashboard-map-workspace" role="region" aria-label="World intelligence map">
       {/* ── MAP ── */}
       <ErrorBoundary name="Map">
         <OsirisMap 
@@ -1766,7 +1675,9 @@ export default function Dashboard() {
           onLayerOff={key => setActiveLayers(prev => ({ ...prev, [key]: false }))}
           mapStyle={mapStyle === 'satellite' ? 'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}' : 'dark'} 
           onEntityClick={handleEntityClick} 
+          pickedCameras={cameraWall}
           onMouseCoords={handleMouseCoords} 
+          lidar={lidar.overlay}
           onRightClick={handleRightClick} 
           onViewStateChange={setMapView}
           onReady={() => setMapReady(true)}
@@ -1774,6 +1685,7 @@ export default function Dashboard() {
           alertPinIds={pinnedAlertIds}
           sweepData={sweepData}
           scanTargets={scanTargets}
+          demoMode={demoMode}
           theme={osirisTheme}
           arcgisLayers={arcgisLayers.filter(l => l.visible).map(l => ({ id: l.id, title: l.title, geojson: l.geojson, color: l.color, opacity: l.opacity }))}
           onMapCenter={setMapCenter}
@@ -1790,7 +1702,7 @@ export default function Dashboard() {
           drawMode={drawMode}
           onDrawProgress={setDrawProgress}
           drawCommand={drawCommand}
-          onDrawCancel={() => { setDrawMode(null); setDrawProgress(null); }}
+          onDrawCancel={() => { lidarCancelDraw(); armCutout(false); setDrawMode(null); setDrawProgress(null); }}
           onDrawComplete={handleDrawComplete}
           drawnPolygons={drawnPolygons}
           aircraftAirports={aircraftAirports}
@@ -1816,11 +1728,9 @@ export default function Dashboard() {
 
       {/* ── DIRECTIONS — opens beside the right-hand tool rail, under the top bar ── */}
       <div
-        className={`dashboard-directions absolute ${isMobile ? 'top-3' : 'top-[64px]'} z-[400] w-[min(92vw,384px)] pointer-events-auto`}
+        className={`absolute ${isMobile ? 'top-3' : 'top-[64px]'} z-[400] w-[min(92vw,384px)] pointer-events-auto`}
         style={isMobile ? { left: '50%', transform: 'translateX(-50%)' } : { right: '56px' }}
       >
-        {(showDirections || navSession) && <PanelControls title="Directions" minimised={directionsMinimised} onToggle={() => setDirectionsMinimised(value => !value)} onClose={() => { setShowDirections(false); setNavSession(null); setNavProgress(null); setFollowUser(false); setActiveRoute(null); setRouteTarget(null); setDirectionsMinimised(false); }} />}
-        <div className="panel-window-body" hidden={directionsMinimised}>
         {navSession ? (
           <motion.div initial={{ opacity: 0, y: -12 }} animate={{ opacity: 1, y: 0 }}>
             <NavigationView
@@ -1883,18 +1793,17 @@ export default function Dashboard() {
             />
           </motion.div>
         )}
-        </div>
       </div>
 
       {/* ── SEARCH — a spotlight at the top of the map: places, addresses, coordinates ── */}
       <AnimatePresence>
         {showDesktopSearch && !isMobile && (
-          <MapToolPanel width={560} title="Search places" onClose={() => setShowDesktopSearch(false)}>
+          <div data-hud className="absolute top-[92px] left-1/2 -translate-x-1/2 z-[450] w-[min(560px,calc(100vw-180px))] pointer-events-auto">
             <motion.div initial={{ opacity: 0, y: -8, scale: 0.98 }} animate={{ opacity: 1, y: 0, scale: 1 }} exit={{ opacity: 0, y: -8, scale: 0.98 }} transition={{ duration: 0.16 }}>
               <SearchBar center={mapCenter} onClose={() => setShowDesktopSearch(false)} onDirections={openDirectionsTo}
                 onLocate={(lat, lng, zoom) => setFlyToLocation({ lat, lng, zoom, ts: Date.now() })} />
             </motion.div>
-          </MapToolPanel>
+          </div>
         )}
       </AnimatePresence>
 
@@ -1943,16 +1852,23 @@ export default function Dashboard() {
       </motion.div>
 
       {/* ── HEADER ── */}
-      <motion.div data-hud initial={{ opacity: 0, y: -20 }} animate={revealed ? { opacity: 1, y: 0 } : { opacity: 0, y: -20 }} transition={hudIn(0.15)} className={`botazez-map-header absolute top-4 z-[200] pointer-events-none flex flex-col`} style={{ left: isMobile ? '24px' : '64px', right: '24px' }}>
-        <div className="omnelia-brand-lockup omnelia-glass flex items-center gap-3 w-fit">
-          <img src="/brand/ardi-sec-glass.webp" alt="ARDI — Botazez by Omnelia SI" className="w-9 h-9 md:w-11 md:h-11 shrink-0 object-contain drop-shadow-[0_0_10px_rgba(0,229,255,0.45)]" />
+      <motion.div data-hud initial={{ opacity: 0, y: -20 }} animate={revealed ? { opacity: 1, y: 0 } : { opacity: 0, y: -20 }} transition={hudIn(0.15)} className={`absolute top-4 z-[200] pointer-events-none flex flex-col`} style={{ left: isMobile ? '24px' : '64px', right: '24px' }}>
+        <div className="flex items-center gap-3 w-fit">
+          <svg viewBox="0 0 650 500" className="w-8 h-8 md:w-10 md:h-10 shrink-0 transition-colors duration-500 text-[#D4AF37] drop-shadow-[0_0_8px_rgba(255,215,0,0.5)]" fill="currentColor">
+            <path d="m620.39,364.82c-0.53628-7.2677-1.7767-14.482-5.0286-21.276-9.4786-19.803-33.963-29.34-53.026-19.284-15.333,8.0885-22.563,29.331-13.578,45.149,6.873,12.099,23.072,18.235,35.622,10.228,4.4328-2.828,7.6343-7.2793,8.9938-12.286,1.3595-5.0063,0.68452-10.798-2.9392-15.401-2.2364-2.8407-5.4473-4.7654-9.1114-5.408-3.664-0.64263-8.1708,0.40388-10.875,3.9972-1.7829,2.3692-1.91,4.5449-1.4108,7.1127,0.24961,1.2839,0.78116,2.8399,2.3513,3.9972,1.5702,1.1573,4.2926,1.9424,5.5844,0.58783,1.1069-1.1607-0.67477-3.153-0.73029-4.7559-0.0388-0.83158-0.0772-1.7317,0.26004-2.4745,0.89679-1.1463,1.8493-1.342,3.4682-1.0581,1.6548,0.29023,3.6474,1.4542,4.5851,2.6452v0.0588c2.0224,2.5986,2.3717,5.5943,1.5284,8.6999-0.81645,3.0066-2.8568,5.919-5.4668,7.7006l-0.29391,0.23513c-8.5452,5.4516-18.484,0.70317-23.392-7.9366-6.7162-11.823-1.5113-26.282,10.285-32.505,15.078-7.9537,35.744,1.451,40.36,17.085,4.566,15.464,2.8715,30.938,0.27385,37.511l10.609,0.073c2.5579-12.089,1.9287-15.035,1.9287-22.696z" />
+            <path d="m158.66,157a70.231,70.231,0,0,0,-14.44,42.81,70.235,70.235,0,1,0,140.47,0,70.231,70.231,0,0,0,-14.28,-42.81h-111.75z" />
+            <path d="m140.86,465.53c-6.7333,0-8.7137-5.4462-12.181-25.899-2.4479-14.774-7.1068-28.463-10.502-43.043-3.0219-13.117-5.6425-20.332-9.6694-26.618-6.5526-10.229-6.3011-20.921,0.71691-30.481,6.33-8.6232,6.827-11.121,6.5471-32.901-0.13783-10.725-0.56403-21.286-0.94711-23.468-0.88077-5.0179-4.6148-7.6923-13.904-9.9586-8.4827-2.0695-16.525-2.2933-41.967-1.1681-18.144,0.80245-20.457,0.72323-22.75-0.77901-5.627-3.687-2.9527-8.8405,12.261-23.626,15.69-15.249,23.876-24.688,38.811-44.75,26.839-36.053,30.927-40.83,57.501-49.189,19.575-6.1582,26.691-9.0119,62.031-10.06,24.654-0.7309,38.767,2.5963,45.357,3.3466,25.219,2.8716,66.247,14.877,91.933,26.083,13.581,5.9249,14.042,6.1723,30.115,16.152,11.981,7.4391,18.733,10.459,35.44,15.034,34.886,9.553,56.753,7.7583,92,10.378,9.2579,0.68808,49.298,3.5149,74.5,4.4784,30.689,1.1732,35.835-2.0376,38.423,0.54994,2.0315,2.0315,0.5636,8.1815,0.6024,14.306,0.0237,3.7378-0.18399,7.6642-0.48569,11.602-8.1923-1.424-8.0353-1.3676-26.54-2.9165-1.6808-0.14069-16.718-1.6695-44.5-4.1726-11.867-1.0692-70.326-2.8448-105.5-3.9248-16.997-0.52189-34.357-4.7228-51-1.2347-5.7624,1.2076,2.387-1.1161-16,7.4812-36.313,14.051-55.853,23.79-104.5,32.83-30.774,4.5201-33.208,4.9745-36.376,7.2909-1.7456,1.2764-1.662,1.6171,1.6767,6.8363,3.5642,5.5717,14.275,15.81,29.699,28.389,51.619,43.564,115.05,77.431,162.89,98.598,22.221,9.5122,37.55,14.655,50.108,16.811,61.892,13.654,134.26-9.4938,136.11-56.959,0.0489-1.256,0.49928-6.001-0.1398-12.079-0.44539-4.2357-0.89625-7.3216-2.2932-11.095-3.9795-10.75-12.413-20.407-28.672-21.755-11.746,0.022-20.375,6.1561-23.95,16.17-4.5622,12.78,1.3185,27.071,14.023,29.565,6.6403,1.3038,11.222-0.5256,14.271-4.4679,3.3424-4.3221,3.72-12.026,1.3559-15.634-2.2757-3.4732-7.2459-5.2754-10.824-3.9248-3.6125,1.3636-4.9933,0.36555-0.6538-3.1839,0.38036-0.24867,0.77844-0.4586,1.191-0.63136,6.6675-2.7918,17.127,4.1226,17.913,14.135,0.7119,11.495-7.7045,20.279-19.249,20.94-6.5659,0.37574-14.594-1.9665-20.026-7.8035-13.425-14.428-9.1712-34.885,2.9586-45.762,4.6131-4.1366,7.7535-6.0583,14.065-7.4773,19.37-4.3554,37.69,4.5134,45.528,24.301,3.5645,8.9992,3.7675,16.201,3.8515,23.221,0.70438,58.895-65.742,87.202-131.95,82.517-28.009-2.4123-46.229-6.8095-80.495-20.915-36.58-12.09-143.44-68.32-207.96-120.33-18.846-15.317-30.511-22.813-33.055-21.24-0.61585,0.38062-0.98989,11.992-0.99221,30.802-0.004,28.758-0.1019,30.352-2.0717,33.583-3.2793,5.3791-4.935,17.725-5.9822,44.608-1.6327,41.914-2.675,60.915-3.4439,62.778-1.3963,3.383-7.0306,4.6642-13.289,4.6642zm221.62-252.27c0.41803-2.1707-4.6044-8.6243-11.231-13.08-10.396-6.9893-22.385-11.512-34.092-15.96-71.934-23.518-145.08-20.065-174.03-4.962-10.593,5.1512-14.126,7.777-22.813,15.582-4.1291,3.7102-9.5939,9.7305-12.144,13.379-5.133,7.3428-10.014,13.339-19.014,23.362-9.3026,10.359-14.5,16.774-14.5,17.897,0,1.5721,7.8962,3.1488,17.5,3.5809,81.15,10.292,230.44,14.198,270.32-39.799zm224.18-69.351c-16.558-0.50003-42.467-2.0158-63.5-4.8954-19.525-2.6732-39.047-6.067-58-11.467-17.982-5.123-35.124-12.85-52.5-19.754-7.7243-3.0694-15.32-6.4533-23-9.6318-8.319-3.4429-16.53-7.1723-25-10.224-15.523-5.5928-30.986-11.946-47.239-14.789-41.988-7.3464-85.261-8.7793-127.76-5.4986-23.554,1.8182-46.695,7.7124-69.5,13.878-17.863,4.8293-35.019,11.972-52.5,18.041-5.069,1.761-10.039,6.841-15.177,5.321-5.396-1.6-10.73-7.749-10.317-13.361,0.434-5.884,7.835-9.014,12.753-12.272,16.823-11.146,36.498-17.485,55.661-23.803,19.219-6.3349,38.923-12.127,59.072-14.001,54.326-5.0532,110.09-3.4301,163.5,7.7269,28.29,5.9098,53.945,20.759,81,30.92,31.437,11.806,61.76,27.444,94.5,34.909,33.045,7.534,83.745,9.6292,101.22,9.5911,6.5425-0.0143,6.7685,0.0708,8.3595,3.1475,1.8515,3.5805,3.1256,14.296,1.7926,15.077-1.3395,0.78418-21.593,1.4453-33.376,1.0894z" />
+          </svg>
           <div className="flex flex-col items-start gap-0.5">
             <h1 className="text-lg md:text-xl font-bold tracking-[0.4em] text-[#D4AF37] font-mono">BOTAZEZ</h1>
-            <span className="botazez-tagline text-[11px] md:text-[12px] font-mono tracking-[0.2em] opacity-80 uppercase text-[#D4AF37]">GLOBAL INTELLIGENCE COMMAND</span>
-            <OmneliaBrand />
+            <span className="text-[9px] md:text-[10px] font-mono tracking-[0.2em] opacity-80 uppercase text-[#D4AF37]">OPEN SOURCE INTELLIGENCE</span>
           </div>
         </div>
-        {!showDesktopSearch && mobilePanel !== 'search' && <button type="button" data-search-toggle className="omnelia-search-launch omnelia-glass" onClick={() => { if (isMobile) setMobilePanel('search'); else setShowDesktopSearch(true); }}><Search aria-hidden="true"/><span>Search a place or coordinates</span><kbd aria-hidden="true">⌘/Ctrl F</kbd></button>}
+        <div className="flex items-center gap-3 mt-1.5 pl-[44px] min-w-0 pr-4">
+          <span className="text-[9px] md:text-[9px] text-[var(--text-muted)] font-mono tracking-[0.2em] md:tracking-[0.3em] uppercase opacity-40 truncate">
+            REAL-TIME GLOBAL MONITORING <span className="hidden md:inline">· FLIGHTS · MARITIME · SATELLITES · CCTV · WEATHER · CYBER THREATS</span>
+          </span>
+        </div>
       </motion.div>
 
 
@@ -1963,7 +1879,7 @@ export default function Dashboard() {
           <ZuluClock />
         </span>
 
-        <span className="flex items-center gap-1" title="API connection status; individual sources may be unavailable or cached">STATUS: <span className={backendStatus === 'connected' ? 'text-[var(--alert-green)]' : 'text-[var(--alert-red)]'}>{backendStatus === 'connected' ? 'CONNECTED' : backendStatus.toUpperCase()}</span></span>
+        <span className="flex items-center gap-1" title="Backend connection status">STATUS: <span className={backendStatus === 'connected' ? 'text-[var(--alert-green)]' : 'text-[var(--alert-red)]'}>{backendStatus === 'connected' ? 'LIVE' : backendStatus.toUpperCase()}</span></span>
 
         <span className="hidden lg:inline-flex items-center gap-1" title="Number of active data layers">
           <span className="text-[var(--cyan-primary)] font-bold">{Object.values(activeLayers).filter(Boolean).length}</span>
@@ -1979,7 +1895,9 @@ export default function Dashboard() {
 
         <span className="text-[11px] font-bold tracking-[0.2em] text-[var(--text-muted)] opacity-50">{APP_VERSION}</span>
         
-        <ArdiPanel />
+        <TokenPanel />
+
+        <SupportMenu />
       </motion.div>
 
       {/* ── MOBILE: Compact top status ── */}
@@ -1988,7 +1906,8 @@ export default function Dashboard() {
       {isMobile && !showDirections && !navSession && (
         <motion.div initial={{ opacity: 0 }} animate={{ opacity: revealed ? 1 : 0 }} transition={hudIn(0.35)} className="absolute top-3 right-3 z-[200] pointer-events-auto flex flex-col items-end gap-1.5">
           <div className="flex items-center gap-2">
-            <ArdiPanel compact />
+            <TokenPanel />
+            <SupportMenu compact />
           </div>
         </motion.div>
       )}
@@ -1996,15 +1915,251 @@ export default function Dashboard() {
 
 
       {/* ── NEW SIDEBAR (Root Level) ── */}
-      {showLayers && !isMobile && <div data-hud className="dashboard-floating-layers"><LayerPanel {...terrainPanelProps} revealed={revealed} data={data} activeLayers={activeLayers} setActiveLayers={setActiveLayers} theme={osirisTheme} setTheme={setOsirisTheme} capabilities={capabilities} liveStatus={layerLiveStatus} /></div>}
+      {showLayers && !isMobile && <div data-hud><LayerPanel {...terrainPanelProps} revealed={revealed} data={data} activeLayers={activeLayers} setActiveLayers={setActiveLayers} theme={osirisTheme} setTheme={setOsirisTheme} capabilities={capabilities} liveStatus={layerLiveStatus} /></div>}
 
 
 
       {/* ── RIGHT TOOL STRIP (desktop only — mobile uses bottom nav) ── */}
+      {!isMobile && <motion.div data-hud initial={{ opacity: 0, x: 12 }} animate={revealed ? { opacity: 1, x: 0 } : { opacity: 0, x: 12 }} transition={hudIn(0.3)} className="absolute right-2 top-1/2 -translate-y-1/2 flex flex-col items-center gap-2 z-[250] pointer-events-auto bg-black/40 backdrop-blur-sm p-1 rounded-full border border-white/5">
+        <div className="relative group">
+          <button onClick={() => { setShowIntel(!showIntel); setShowOi(false); setShowMarkets(false); setShowAlerts(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-all focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 border duration-200 ${showIntel ? 'bg-[var(--gold-primary)]/20 border-[var(--gold-primary)]/70 shadow-[0_0_18px_rgba(var(--gold-rgb),0.35)]' : 'bg-[var(--gold-primary)]/[0.07] border-[var(--gold-primary)]/35 hover:bg-[var(--gold-primary)]/15 hover:border-[var(--gold-primary)]/60 hover:shadow-[0_0_14px_rgba(var(--gold-rgb),0.25)]'}`} title="OSINT Recon — IP lookup, network sweep, geolocation" aria-label="OSINT Recon" aria-expanded={showIntel}>
+            <Radar className={`w-4 h-4 ${showIntel ? 'text-[var(--gold-light)]' : 'text-[var(--gold-primary)]'}`} />
+            {showIntel && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">RECON</span>
+          <AnimatePresence>
+            {showIntel && (
+              <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} className="absolute right-12 top-1/2 -translate-y-1/2 w-80">
+                <OsintPanel onSweepVisualize={setSweepData} onScanGeolocate={(target, data) => {
+                  setScanTargets(prev => {
+                    const existing = prev.filter(t => t.id !== target);
+                    return [{ id: target, timestamp: Date.now(), ...data }, ...existing].slice(0, 10);
+                  });
+                  setFlyToLocation({ lat: data.lat, lng: data.lng, ts: Date.now() });
+                }} />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+        <div className="relative group">
+          <button onClick={() => { setShowIntel(false); setShowOi(false); setShowAlerts(false); setShowMarkets(false); setShowSpaceCam(v => !v); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showSpaceCam ? 'bg-[#00E5FF]/20' : 'hover:bg-white/10'}`} title="Live from Space — 24/7 video downlink from the ISS" aria-label="Live from Space" aria-expanded={showSpaceCam}>
+            <Radio className={`w-4 h-4 ${showSpaceCam ? 'text-[#00E5FF]' : 'text-white/60'}`} />
+            {showSpaceCam && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[#00E5FF]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">SPACE</span>
+          <AnimatePresence>
+            {showSpaceCam && (
+              <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} className="absolute right-12 top-1/2 -translate-y-1/2 w-80">
+                <SpaceCam />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+        <div ref={marketsAnchor} className="relative group">
+          <button onClick={() => { setShowMarkets(!showMarkets); setShowOi(false); setShowIntel(false); setShowAlerts(false); setShowSpaceCam(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showMarkets ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="Markets — crypto prices, space weather, global indices" aria-label="Markets" aria-expanded={showMarkets}>
+            <BarChart3 className={`w-4 h-4 ${showMarkets ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
+            {showMarkets && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">MARKETS</span>
+          <AnimatePresence>
+            {showMarkets && (
+              <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} className="absolute right-12 w-[380px]" style={{ top: marketsTop }}>
+                <MarketsPanel data={data} spaceWeather={spaceWeather} />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+        <div className="relative group">
+          <button onClick={() => { setShowAlerts(!showAlerts); setShowOi(false); setShowIntel(false); setShowMarkets(false); setShowDrawing(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showAlerts ? 'bg-[#FF3D3D]/20' : 'hover:bg-white/10'}`} title="Live Alerts — earthquakes, conflicts, breaking news" aria-label="Live Alerts" aria-expanded={showAlerts}>
+            <AlertTriangle className={`w-4 h-4 ${showAlerts ? 'text-[#FF3D3D]' : 'text-white/60'}`} />
+            {showAlerts && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[#FF3D3D]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">ALERTS</span>
+          <AnimatePresence>
+            {showAlerts && (
+              <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} className="absolute right-12 top-1/2 -translate-y-1/2 w-80">
+                <LiveAlerts data={data} onLocate={(lat, lng, options) => setFlyToLocation({ lat, lng, zoom: options?.zoom, alertId: options?.alertId, ts: Date.now() })} pinsOn={activeLayers.alert_pins} onTogglePins={on => setActiveLayers(prev => ({ ...prev, alert_pins: on }))} onPinnedChange={setPinnedAlertIds} onWatchFeed={(url, name) => { setLiveFeedUrl(url); setLiveFeedName(name); }} onRefresh={() => fetchEndpoint('/api/news', newsTransform)} />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+        <div className="relative group">
+          <button onClick={() => { setShowDrawing(!showDrawing); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showDrawing ? 'bg-[#00E5FF]/20' : 'hover:bg-white/10'}`} title="Draw — measure areas of interest on the map" aria-label="Draw" aria-expanded={showDrawing}>
+            <PenLine className={`w-4 h-4 ${showDrawing ? 'text-[#00E5FF]' : 'text-white/60'}`} />
+            {showDrawing && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[#00E5FF]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">DRAW</span>
+        </div>
+
+        {/* A named group: the OI panel opens inside this wrapper, and an unnamed group would light every hover style in the panel at once. */}
+        <div ref={oiAnchor} className="relative group/oi">
+          {/* OI, the strip's main tool: bigger than the rest, in the middle of it, in its own colours. */}
+          <button onClick={() => { setShowOi(!showOi); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); }}
+            className={`relative w-11 h-11 rounded-full flex flex-col items-center justify-center gap-[3px] border transition-all duration-200 focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showOi ? 'bg-[var(--gold-primary)]/20 border-[var(--gold-primary)]/70 shadow-[0_0_18px_rgba(var(--gold-rgb),0.35)]' : 'bg-[var(--gold-primary)]/[0.07] border-[var(--gold-primary)]/35 hover:bg-[var(--gold-primary)]/15 hover:border-[var(--gold-primary)]/60 hover:shadow-[0_0_14px_rgba(var(--gold-rgb),0.25)]'}`}
+            title="OI — talk to it and it works the map for you, or run a forecast, on your own AI key (O)" aria-label="OI" aria-expanded={showOi}>
+            <OiMark size={18} live={oi.state?.status === 'running' || assist.busy} />
+            <span className={`text-[7.5px] font-mono font-semibold tracking-[0.2em] leading-none pl-[0.2em] ${showOi ? 'text-[var(--gold-light)]' : 'text-[var(--gold-primary)]'}`}>OI</span>
+            {showOi && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-5 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
+              />
+            )}
+            {oi.state?.status === 'running' && <span aria-hidden="true" className="absolute top-0 right-0 w-2 h-2 rounded-full bg-[var(--gold-light)] border border-black/60 animate-pulse" />}
+          </button>
+          {!showOi && <span className="absolute right-14 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover/oi:opacity-100 group-focus-within/oi:opacity-100 transition-opacity pointer-events-none">OI · ASSIST &amp; FORECAST</span>}
+          <AnimatePresence>
+            {showOi && (
+              <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} className="absolute right-[60px] w-[412px]" style={{ top: oiTop }}>
+                <OiPanel oi={oi} selected={oiSelected} onSelect={setOiSelected} onClose={() => { setShowOi(false); setOiTheater(false); setOiAutoFocus(false); }}
+                  focus={oiFocus} onFocus={toggleOiFocus} onLocate={handleOiLocate}
+                  theater={oiTheater} onTheater={setOiTheater} following={oiFollowing} onFollow={followOi}
+                  assist={assist} mode={oiMode} onMode={setOiMode} speakOn={oiVoice} onSpeak={setOiVoicePersist} autoFocus={oiAutoFocus}
+                  stage={oiStage} onStage={setOiStage} />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+        <div className="relative group">
+          <button onClick={() => { setShowDirections(!showDirections); setRouteTarget(null); if (showDirections) { setActiveRoute(null); } setShowDesktopSearch(false); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); setShowDrawing(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showDirections ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="Directions — turn-by-turn routing" aria-label="Directions" aria-expanded={showDirections}>
+            <Route className={`w-4 h-4 ${showDirections ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
+            {showDirections && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">ROUTE</span>
+        </div>
+
+        <div className="relative group">
+          <button data-search-toggle onClick={() => { setShowDesktopSearch(!showDesktopSearch); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); setShowDrawing(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showDesktopSearch ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="Search — find locations, cities, coordinates" aria-label="Search" aria-expanded={showDesktopSearch}>
+            <Search className={`w-4 h-4 ${showDesktopSearch ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
+            {showDesktopSearch && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">SEARCH</span>
+        </div>
+
+        {/* Separator */}
+        <div className="w-4 h-px bg-white/10 mx-auto" />
+
+        {/* ── ARCGIS INTEL ── */}
+        <div className="relative group">
+          <button onClick={() => { const open = !(showArcGIS && lidar.tab === 'layers'); setLidarTab('layers'); setShowArcGIS(open); setShowRemote(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showArcGIS && lidar.tab === 'layers' ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="ArcGIS — search & import geospatial intel layers" aria-label="ArcGIS" aria-expanded={showArcGIS && lidar.tab === 'layers'}>
+            <Database className={`w-4 h-4 ${showArcGIS && lidar.tab === 'layers' ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
+            {showArcGIS && lidar.tab === 'layers' && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
+              />
+            )}
+            {arcgisLayers.length > 0 && <span className="absolute -top-0.5 -right-0.5 min-w-[14px] h-[14px] flex items-center justify-center rounded-full bg-[var(--gold-primary)] text-black text-[9px] font-mono font-bold leading-none px-0.5">{arcgisLayers.length}</span>}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">ARCGIS</span>
+          <AnimatePresence>
+            {showArcGIS && (
+              <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} className="absolute right-12 top-1/2 -translate-y-1/2 w-[340px]">
+                <div className="glass-panel p-3 max-h-[70vh] overflow-y-auto styled-scrollbar">
+                  <ArcGISPanel
+                    onImportLayer={(layer) => setArcgisLayers(prev => [...prev.filter(l => l.id !== layer.id), { ...layer, color: layer.color || '#D4AF37', visible: true, opacity: layer.opacity ?? 0.8 }])}
+                    onRemoveLayer={(id) => setArcgisLayers(prev => prev.filter(l => l.id !== id))}
+                    onUpdateLayer={(id, updates) => setArcgisLayers(prev => prev.map(l => l.id === id ? { ...l, ...updates } : l))}
+                    importedLayers={arcgisLayers}
+                    mapBounds={mapCenter?.bounds || null}
+                    onSatellite={() => setMapStyle('satellite')}
+                    onFlyTo={(lat, lng, zoom) => setFlyToLocation({ lat, lng, zoom, ts: Date.now() })}
+                  />
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
 
 
-      {isMobile && showSpaceCam && <MapToolPanel width={380} title="Space video" onClose={() => setShowSpaceCam(false)}><div className="glass-panel p-3"><button className="dashboard-action" onClick={() => setShowSpaceCam(false)}>Close space video</button><SpaceCam /></div></MapToolPanel>}
-      {isMobile && showArcGIS && <MapToolPanel width={380} title="Map data" onClose={() => setShowArcGIS(false)}><div className="glass-panel p-3"><button className="dashboard-action" onClick={() => setShowArcGIS(false)}>Close map data</button><ArcGISPanel onImportLayer={layer => setArcgisLayers(previous => [...previous.filter(item => item.id !== layer.id), { ...layer, color: layer.color || '#D4AF37', visible: true, opacity: layer.opacity ?? 0.8 }])} onRemoveLayer={id => setArcgisLayers(previous => previous.filter(layer => layer.id !== id))} onUpdateLayer={(id, updates) => setArcgisLayers(previous => previous.map(layer => layer.id === id ? { ...layer, ...updates } : layer))} importedLayers={arcgisLayers} mapBounds={mapCenter?.bounds || null} /></div></MapToolPanel>}
+        {/* ── TERRAIN ── The ArcGIS panel's terrain tools, one click away. */}
+        <div className="relative group">
+          <button onClick={() => { const open = !(showArcGIS && lidar.tab === 'terrain'); setLidarTab('terrain'); setShowArcGIS(open); setShowRemote(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showArcGIS && lidar.tab === 'terrain' ? 'bg-[var(--gold-primary)]/20' : 'hover:bg-white/10'}`} title="Terrain — lidar relief, profiles, field drainage, cut / fill, and cut-outs of the map in 3D" aria-label="Terrain" aria-expanded={showArcGIS && lidar.tab === 'terrain'}>
+            <Mountain className={`w-4 h-4 ${showArcGIS && lidar.tab === 'terrain' ? 'text-[var(--gold-primary)]' : 'text-white/60'}`} />
+            {showArcGIS && lidar.tab === 'terrain' && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--gold-primary)]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">TERRAIN</span>
+        </div>
+
+        {/* Separator */}
+        <div className="w-4 h-px bg-white/10 mx-auto" />
+
+        {/* ── WORLD REMOTE ── */}
+        <div className="relative group">
+          <button onClick={() => { setShowRemote(!showRemote); setShowArcGIS(false); setShowIntel(false); setShowMarkets(false); setShowAlerts(false); setShowSpaceCam(false); setShowDrawing(false); setShowDesktopSearch(false); }} className={`relative w-8 h-8 rounded-full flex items-center justify-center transition-colors focus:outline-none focus-visible:ring-1 focus-visible:ring-white/50 ${showRemote ? 'bg-[var(--cyan-primary)]/20' : 'hover:bg-white/10'}`} title="World Remote — control nearby Bluetooth devices (TVs, speakers, AC)" aria-label="World Remote" aria-expanded={showRemote}>
+            <Bluetooth className={`w-4 h-4 ${showRemote ? 'text-[var(--cyan-primary)]' : 'text-white/60'}`} />
+            {showRemote && (
+              <span
+                aria-hidden="true"
+                className="absolute -right-1 top-1/2 -translate-y-1/2 h-4 w-[2px] rounded-full bg-current text-[var(--cyan-primary)]"
+              />
+            )}
+          </button>
+          <span className="absolute right-11 top-1/2 -translate-y-1/2 px-2 py-1 text-[9px] font-mono tracking-wider text-white/80 bg-black/80 backdrop-blur-sm rounded whitespace-nowrap opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 transition-opacity pointer-events-none">REMOTE</span>
+          <AnimatePresence>
+            {showRemote && (
+              <motion.div initial={{ opacity: 0, x: 20 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 20 }} className="absolute right-12 top-1/2 -translate-y-1/2 w-80">
+                <WorldRemote onClose={() => setShowRemote(false)} onPlaceOnMap={(devs) => {
+                  setScanTargets(prev => {
+                    const ids = new Set(prev.map((t: any) => t.id));
+                    const next = [...prev];
+                    devs.forEach(d => { if (!ids.has(d.id)) next.unshift({ id: d.id, name: d.name, lat: d.lat, lng: d.lng, type: d.type, color: d.color, timestamp: Date.now(), source: 'BLE' }); });
+                    return next.slice(0, 20);
+                  });
+                  if (devs.length > 0) setFlyToLocation({ lat: devs[0].lat, lng: devs[0].lng, ts: Date.now() });
+                }} />
+              </motion.div>
+            )}
+          </AnimatePresence>
+        </div>
+
+
+      </motion.div>}
 
       {/* ── LIVE FEED VIEWER OVERLAY ── */}
       <AnimatePresence>
@@ -2013,17 +2168,15 @@ export default function Dashboard() {
             initial={{ opacity: 0, scale: 0.9 }}
             animate={{ opacity: 1, scale: 1 }}
             exit={{ opacity: 0, scale: 0.9 }}
-            className={liveFeedMinimised ? 'live-feed-minimised' : 'fixed inset-0 z-[500] flex items-center justify-center bg-black/70 backdrop-blur-sm'}
+            className="fixed inset-0 z-[500] flex items-center justify-center bg-black/70 backdrop-blur-sm"
             onClick={() => setLiveFeedUrl(null)}
           >
             <motion.div
               initial={{ y: 20 }}
               animate={{ y: 0 }}
-              role="dialog" aria-label="Video viewer" className={`${liveFeedMinimised ? 'w-full' : 'w-[90vw]'} max-w-[900px] flex flex-col relative rounded-xl overflow-hidden border border-[var(--border-primary)] shadow-2xl bg-black`}
+              className="w-[90vw] max-w-[900px] flex flex-col relative rounded-xl overflow-hidden border border-[var(--border-primary)] shadow-2xl bg-black"
               onClick={e => e.stopPropagation()}
             >
-              <PanelControls title="Video viewer" minimised={liveFeedMinimised} onToggle={() => setLiveFeedMinimised(value => !value)} onClose={() => { setLiveFeedUrl(null); setLiveFeedMinimised(false); }}/>
-              <div className="panel-window-body" hidden={liveFeedMinimised}>
               {/* Header */}
               <div className="flex items-center justify-between px-4 py-2.5 bg-[#111] border-b border-[var(--border-primary)]">
                 <div className="flex items-center gap-2">
@@ -2041,10 +2194,10 @@ export default function Dashboard() {
                     rel="noopener noreferrer"
                     className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-[var(--border-primary)] hover:bg-[var(--gold-primary)] hover:text-black text-white transition-colors text-[10px] font-mono"
                   >
-                    <span>Open in YouTube</span>
+                    <span>{isYouTubeUrl(liveFeedUrl) ? 'Open in YouTube' : 'Open site'}</span>
                     <ExternalLink className="w-3 h-3" />
                   </a>
-                  <button onClick={() => setLiveFeedUrl(null)} aria-label="Close live stream" className="text-white/70 hover:text-white transition-colors p-1">
+                  <button onClick={() => setLiveFeedUrl(null)} className="text-white/70 hover:text-white transition-colors p-1">
                     <X className="w-5 h-5" />
                   </button>
                 </div>
@@ -2053,12 +2206,12 @@ export default function Dashboard() {
               {/* Body — iframe or external card */}
               {liveFeedEmbedAllowed ? (
                 <div className="w-full aspect-video relative bg-black">
-                  <iframe
-                    src={liveFeedUrl}
+                  {liveFeedSrc && <iframe
+                    src={liveFeedSrc}
                     className="w-full h-full absolute inset-0"
                     allow="autoplay; encrypted-media"
                     allowFullScreen
-                  />
+                  />}
                 </div>
               ) : (
                 <div className="w-full aspect-video flex items-center justify-center bg-black/95">
@@ -2092,7 +2245,6 @@ export default function Dashboard() {
                   </span>
                 </div>
               )}
-              </div>
             </motion.div>
           </motion.div>
         )}
@@ -2102,14 +2254,20 @@ export default function Dashboard() {
       {isMobile && (
         <>
           {/* Mobile Bottom Navigation */}
-          <nav className="mobile-nav" aria-label="Dashboard tools">
+          <div className="mobile-nav">
             <div className="glass-panel mobile-nav-inner">
               {[
-                { id: 'overview' as const, icon: Activity, label: 'Overview' },
-                { id: 'layers' as const, icon: Layers, label: 'Layers' },
-                { id: 'search' as const, icon: Search, label: 'Search' },
-                { id: 'route' as const, icon: Route, label: 'Directions' },
-                { id: 'tools' as const, icon: SlidersHorizontal, label: 'More tools' },
+                { id: 'layers' as const, icon: Layers, label: 'LAYERS' },
+                { id: 'markets' as const, icon: BarChart3, label: 'MARKETS' },
+                { id: 'intel' as const, icon: Newspaper, label: 'INTEL' },
+                { id: 'recon' as const, icon: Radar, label: 'RECON' },
+                { id: 'oi' as const, icon: Orbit, label: 'OI' },
+                { id: 'search' as const, icon: Search, label: 'SEARCH' },
+                // Routing was reachable only from the desktop tool rail, so a
+                // phone could not open it at all. It sits next to SEARCH
+                // because both answer "take me somewhere".
+                { id: 'route' as const, icon: Route, label: 'ROUTE' },
+                { id: 'remote' as const, icon: Bluetooth, label: 'REMOTE' },
               ].map(tab => {
                 // Routing opens the planner at the top of the screen rather than
                 // the bottom drawer — it needs the room above the keyboard, and
@@ -2127,28 +2285,25 @@ export default function Dashboard() {
                         // ended from the navigation view's own exit.
                         if (navSession) return;
                         setMobilePanel(null);
-                        setDirectionsMinimised(false);
                         setShowDirections((open) => {
                           if (open) setActiveRoute(null);
                           return !open;
                         });
                         return;
                       }
-                      if (mobilePanel === tab.id && mobileMinimised) { setMobileMinimised(false); return; }
-                      if (tab.id === 'overview') setOverviewStartTab('events');
                       setMobilePanel(mobilePanel === tab.id ? null : tab.id);
                     }}
                     aria-pressed={active}
                     disabled={isRoute && Boolean(navSession)}
                     className={`mobile-nav-btn ${active ? 'active' : ''}`}
                   >
-                    <tab.icon className="w-4 h-4" />
-                    <span>{tab.label}</span>
+                    <tab.icon className={`w-4 h-4 ${tab.id === 'recon' ? 'text-[var(--cyan-primary)]' : ''}`} />
+                    <span className={tab.id === 'recon' ? 'text-[var(--cyan-primary)]' : ''}>{tab.label}</span>
                   </button>
                 );
               })}
             </div>
-          </nav>
+          </div>
 
           {/* Mobile Drawer */}
           <AnimatePresence>
@@ -2156,37 +2311,19 @@ export default function Dashboard() {
               <motion.div
                 initial={{ y: '100%' }} animate={{ y: 0 }} exit={{ y: '100%' }}
                 transition={{ type: 'spring', damping: 30, stiffness: 300 }}
-                data-minimised={mobileMinimised}
-                className={`dashboard-mobile-drawer fixed bottom-[52px] left-0 right-0 z-[400] glass-panel ${mobilePanel === 'oi' ? 'oi-glass' : ''} rounded-b-none overflow-y-auto styled-scrollbar`}
+                className={`fixed bottom-[52px] left-0 right-0 z-[400] glass-panel ${mobilePanel === 'oi' ? 'oi-glass' : ''} rounded-b-none overflow-y-auto styled-scrollbar`}
                 style={{ maxHeight: 'min(55vh, calc(100dvh - 100px))', paddingBottom: 'env(safe-area-inset-bottom, 4px)' }}
               >
                 <div className="mobile-drawer-handle" />
                 <div className="px-3 pb-3">
-                  <PanelControls title={mobilePanelTitle} minimised={mobileMinimised} onToggle={() => setMobileMinimised(value => !value)} onClose={() => setMobilePanel(null)}/>
-                  <PanelWindowContext.Provider value={{ minimise: () => setMobileMinimised(true), close: () => setMobilePanel(null) }}><div className="panel-window-body" hidden={mobileMinimised}>
-                  {mobilePanel === 'tools' && <div className="dashboard-more-tools">
-                    {([
-                      ['cameras', 'Cameras', 'Find a public camera and open its viewer.'],
-                      ['markets', 'Markets', 'Explore the available market records.'],
-                      ['intel', 'Alerts', 'Read reported events and source updates.'],
-                      ['recon', 'Research tools', 'Look up public network information.'],
-                      ['oi', 'AI assistant', 'Ask for help with the map and its records.'],
-                      ['draw', 'Draw an area', 'Mark an area on the map and export it.'],
-                      ['mapdata', 'Map data', 'Find and add public geospatial layers.'],
-                      ['space', 'Space video', 'Open the space-video viewing panel.'],
-                      ['remote', 'Nearby devices', 'Connect supported Bluetooth devices.'],
-                    ] as const).map(([id, title, description]) => <button key={id} onClick={() => {
-                      if (id === 'cameras') { setOverviewStartTab('cameras'); setMobilePanel('overview'); }
-                      else if (id === 'draw') { setShowDrawing(true); setMobilePanel(null); }
-                      else if (id === 'mapdata') { setShowArcGIS(true); setMobilePanel(null); }
-                      else if (id === 'space') { setShowSpaceCam(true); setMobilePanel(null); }
-                      else setMobilePanel(id);
-                    }}><strong>{title}</strong><span>{description}</span></button>)}
-                  </div>}
-                  {mobilePanel === 'overview' && <IntelligenceOverview embedded activeTab={overviewStartTab} onTabChange={setOverviewStartTab} cameras={Array.isArray(data.cameras) ? data.cameras : []} camerasEnabled={activeLayers.cctv} onEnableCameras={() => { setActiveLayers(previous => ({ ...previous, cctv: true, cctv_previews: true })); setCameraCatalogRetry(value => value + 1); }} onViewCamera={viewCamera} earthquakes={Array.isArray(data.earthquakes) ? data.earthquakes : []} activeLayers={Object.entries(activeLayers).filter(([key, enabled]) => enabled && !key.endsWith('_controls') && key !== 'wind_particles').length} connection={backendStatus} onLocate={(lat, lng, zoom = 7) => { setFlyToLocation({ lat, lng, zoom, ts: Date.now() }); setMobilePanel(null); }} onAlerts={() => setMobilePanel('intel')} />}
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="hud-text text-[10px] text-[var(--text-primary)]">
+                      {mobilePanel === 'layers' ? 'LAYERS & STATS' : mobilePanel === 'markets' ? 'MARKETS & INTEL' : mobilePanel === 'intel' ? 'INTEL FEED' : mobilePanel === 'recon' ? 'BOTAZEZ RECON' : mobilePanel === 'remote' ? 'WORLD REMOTE' : mobilePanel === 'oi' ? 'BOTAZEZ OI' : 'SEARCH'}
+                    </span>
+                    <button onClick={() => setMobilePanel(null)} className="text-[var(--text-muted)] p-1"><X className="w-4 h-4" /></button>
+                  </div>
                   {mobilePanel === 'layers' && (
                     <>
-                      <fieldset className="dashboard-view-presets"><legend>Start with a view</legend><div>{(Object.keys(DASHBOARD_VIEWS) as (keyof typeof DASHBOARD_VIEWS)[]).map(view => <button key={view} onClick={() => { setActiveLayers(previous => applyDashboardView(previous, view)); if (view === 'Overview') setFlyToLocation({ lat: 20, lng: 0, zoom: 0.8, ts: Date.now() }); }}>{view}</button>)}</div></fieldset>
                       <div className="glass-panel-sm p-2 mb-2">
                         <div className="grid grid-cols-5 gap-1 text-center">
                           <div><div className="hud-label" style={{fontSize:'9px'}}>AIR</div><div className="hud-value text-[10px]">{totalFlights.toLocaleString()}</div></div>
@@ -2204,7 +2341,7 @@ export default function Dashboard() {
                   )}
                   {mobilePanel === 'markets' && <MarketsPanel data={data} spaceWeather={spaceWeather} />}
                   {mobilePanel === 'oi' && (
-                    <OiPanel draft={oiDraft} onDraftChange={setOiDraft} oi={oi} selected={oiSelected} onSelect={setOiSelected} embedded focus={oiFocus} onFocus={toggleOiFocus}
+                    <OiPanel oi={oi} selected={oiSelected} onSelect={setOiSelected} embedded focus={oiFocus} onFocus={toggleOiFocus}
                       onLocate={handleOiLocate} following={oiFollowing} onFollow={followOi}
                       assist={assist} mode={oiMode} onMode={setOiMode} speakOn={oiVoice} onSpeak={setOiVoicePersist}
                       stage={oiStage} onStage={setOiStage} />
@@ -2232,7 +2369,6 @@ export default function Dashboard() {
                       if (devs.length > 0) setFlyToLocation({ lat: devs[0].lat, lng: devs[0].lng, ts: Date.now() });
                     }} />
                   )}
-                  </div></PanelWindowContext.Provider>
                 </div>
               </motion.div>
             )}
@@ -2296,31 +2432,44 @@ export default function Dashboard() {
         </motion.div>
       )}
 
-      {/* ── Camera Viewer ── */}
-      <CameraViewer
-        camera={activeCamera}
-        onClose={() => setActiveCamera(null)}
-        onLocate={(lat, lng) => setFlyToLocation({ lat, lng, ts: Date.now() })}
-        besideOi={showOi && !oiTheater}
-      />
+      {/* ── Field in 3D (ArcGIS panel terrain tools) ── */}
+      {lidar.view3d && <FieldView3D />}
+
+      {/* ── Camera wall: one camera, or up to eight side by side ── */}
+      {cameraWall.length > 0 && (
+        <CameraWall
+          cameras={cameraWall}
+          onClose={closeCamera}
+          onCloseAll={closeAllCameras}
+          onLocate={(lat, lng) => setFlyToLocation({ lat, lng, ts: Date.now() })}
+          besideOi={showOi && !oiTheater}
+          notice={wallNotice}
+          pulse={wallPulse}
+        />
+      )}
 
       {/* ── Entity Graph Panel ── */}
       {/* Guidance belongs over the map, where the clicking happens. */}
       {drawMode && (
         <DrawHud
           mode={drawMode}
+          title={cutoutArmed ? 'CUT OUT' : lidar.drawing ? LIDAR_DRAW_TITLE[lidar.drawing] : undefined}
           progress={drawProgress}
           onUndo={() => sendDraw('undo')}
           onFinish={() => sendDraw('finish')}
-          onCancel={() => { sendDraw('cancel'); setDrawMode(null); setDrawProgress(null); }}
+          onCancel={() => { sendDraw('cancel'); lidarCancelDraw(); armCutout(false); setDrawMode(null); setDrawProgress(null); }}
         />
       )}
 
       {showDrawing && (
-        <MapToolPanel width={320} title="Draw an area" onClose={() => setShowDrawing(false)}>
+        <div className="absolute right-12 top-1/2 -translate-y-1/2 z-[400] w-80 pointer-events-auto">
           <DrawingToolbar
             drawMode={drawMode}
-            onSetDrawMode={setDrawMode}
+            onSetDrawMode={(m) => { lidarCancelDraw(); armCutout(false); setDrawMode(m); }}
+            cutoutArmed={cutoutArmed}
+            onArmCutout={(on) => { lidarCancelDraw(); setCutoutNote(null); setDrawMode(on ? 'rectangle' : null); armCutout(on); }}
+            onCutOut={cutOutBox}
+            cutoutNote={cutoutNote}
             progress={drawProgress}
             polygons={drawnPolygons}
             onDeletePolygon={(id) => setDrawnPolygons(p => p.filter(x => x.id !== id))}
@@ -2335,7 +2484,7 @@ export default function Dashboard() {
             onToggleWatch={toggleWatch}
             watchEvents={watchEvents}
           />
-        </MapToolPanel>
+        </div>
       )}
 
       {/* ── OVERLAYS ── */}
@@ -2366,9 +2515,6 @@ export default function Dashboard() {
       </div>
 
 
-        </div>
-        {dashboardColumns && <IntelligenceOverview activeTab={overviewStartTab} onTabChange={setOverviewStartTab} cameras={Array.isArray(data.cameras) ? data.cameras : []} camerasEnabled={activeLayers.cctv} onEnableCameras={() => { setActiveLayers(previous => ({ ...previous, cctv: true, cctv_previews: true })); setCameraCatalogRetry(value => value + 1); }} onViewCamera={viewCamera} earthquakes={Array.isArray(data.earthquakes) ? data.earthquakes : []} activeLayers={Object.entries(activeLayers).filter(([key, enabled]) => enabled && !key.endsWith('_controls') && key !== 'wind_particles').length} connection={backendStatus} onLocate={(lat, lng, zoom = 7) => setFlyToLocation({ lat, lng, zoom, ts: Date.now() })} onAlerts={() => { setShowAlerts(true); setShowIntel(false); setShowMarkets(false); setShowOi(false); }} />}
-      </div>
     </main>
   );
 }

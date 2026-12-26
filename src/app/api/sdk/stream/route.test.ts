@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { GET, MAX_ENTITIES_PER_EVENT } from './handler';
+import { GET, MAX_ENTITIES_PER_EVENT } from './route';
 
 const store = () => (globalThis as unknown as { sdkEntityStore: Map<string, unknown>; sdkLastUpdate: number });
 
